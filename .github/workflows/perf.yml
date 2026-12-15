@@ -12,10 +12,16 @@ on:
         # transcribe-rtf / ja-accuracy / ja-cer-corpus も道連れにする(後者2つは
         # large-v3-turbo や Common Voice を DL する重量ジョブ)。20 本回すなら
         # startup-time だけに絞れないとコストが桁で変わる。
-        description: "実行するジョブ (all=従来どおり全部 / startup-time=起動時間ジョブのみ)"
+        description: "実行するジョブ (all=従来どおり全部 / startup-time=起動時間ジョブのみ / ja-cer-corpus=公開コーパスCERのみ)"
         type: choice
-        options: [all, startup-time]
+        options: [all, startup-time, ja-cer-corpus]
         default: all
+      corpus_num:
+        # ja-cer-corpus の各コーパス取得発話数。クラウドSTTとのペア比較(ADR-0024 matched-pairs)で
+        # N を増やすため可変にする。既定は従来どおり 50。
+        description: "ja-cer-corpus: 各コーパスの発話数"
+        type: string
+        default: "50"
   release:
     types: [published]
 
@@ -30,6 +36,7 @@ env:
 jobs:
   transcribe-rtf:
     name: 文字起こし RTF / メモリ (Linux)
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
@@ -172,6 +179,7 @@ jobs:
   # 精度回帰の検知が目的。turbo は日本語既定(ADR-0025 #4でベンチ対象化)。kotoba は撤去済み(ADR-0029)。
   # ルビ混入により絶対値は悲観側＝相対/回帰指標として扱う(fixtures/README参照)。
   ja-accuracy:
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all'
     name: 日本語精度 CER (Linux)
     runs-on: ubuntu-22.04
     steps:
@@ -302,6 +310,7 @@ jobs:
   # 起動時間ベンチ(#403 案A): run() 開始→フロント ready(onMount) の経過をアプリが記録し、
   # CI は xvfb でヘッドレス起動→ログ(perf-startup.txt)を回収する（外部計時器は不要＝突合方式）。
   startup-time:
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'startup-time'
     name: 起動時間 (Linux, xvfb)
     runs-on: ubuntu-22.04
     steps:
@@ -535,7 +544,7 @@ jobs:
   # (リリースを重くしない)。既存の ja-accuracy(自前録音)は smoke として別途残す。
   ja-cer-corpus:
     name: 日本語CER 公開コーパス (Common Voice / Linux)
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && (inputs.only == 'all' || inputs.only == 'ja-cer-corpus')
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
@@ -580,13 +589,15 @@ jobs:
         # スクリプト対応(trust_remote_code)を廃止したため 5.x では読めない（#578 スパイクで判明）。
         run: pip install -r scripts/asr_eval/requirements.txt "datasets>=2.19,<3" soundfile librosa
       - name: Fetch corpora (Common Voice ja[CC0] + FLEURS ja[CC-BY]・非同梱・streaming)
+        env:
+          CORPUS_NUM: ${{ inputs.corpus_num || '50' }}
         run: |
           python scripts/asr_eval/fetch_hf_corpus.py \
-            --out-dir "$GITHUB_WORKSPACE/cv_ja" --num 50 \
+            --out-dir "$GITHUB_WORKSPACE/cv_ja" --num "$CORPUS_NUM" \
             --dataset fsicoli/common_voice_17_0 --config ja --split test \
             --text-column sentence --prefix cv
           python scripts/asr_eval/fetch_hf_corpus.py \
-            --out-dir "$GITHUB_WORKSPACE/fleurs_ja" --num 50 \
+            --out-dir "$GITHUB_WORKSPACE/fleurs_ja" --num "$CORPUS_NUM" \
             --dataset google/fleurs --config ja_jp --split test \
             --text-column raw_transcription --prefix fleurs
       - name: Transcribe + CER per corpus (large-v3-turbo)
@@ -620,4 +631,16 @@ jobs:
         with:
           name: ja-cer-corpus-report
           path: ja-cer-corpus-report.md
+          if-no-files-found: warn
+      # 発話単位の仮説テキスト(+参照manifest)を残す。クラウドSTT等とのペア比較
+      # (scripts/asr_eval/compare_cer.py)に使う。音声は含めない(非同梱方針・ADR-0024)。
+      - name: Upload per-utterance hypotheses (text only)
+        uses: actions/upload-artifact@v7
+        with:
+          name: ja-cer-corpus-hyps
+          path: |
+            hyp_cv/
+            hyp_fleurs/
+            cv_ja/manifest.tsv
+            fleurs_ja/manifest.tsv
           if-no-files-found: warn
