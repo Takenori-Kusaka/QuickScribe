@@ -25,7 +25,7 @@ QuickScribe の配布物（WebView UI）には以下のオープンソースが�
 | `@tauri-apps/plugin-global-shortcut@2.4.0` | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
 | `@tauri-apps/plugin-notification@2.6.0` | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
 | `@tauri-apps/plugin-process@2.4.0` | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
-| `@tauri-apps/plugin-updater@2.13.1` | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
+| `@tauri-apps/plugin-updater@2.14.1` | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
 | `@types/estree@1.0.9` | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
 | `@typescript-eslint/types@8.67.0` | MIT | https://github.com/typescript-eslint/typescript-eslint |
 | `acorn@8.19.2` | MIT | https://github.com/acornjs/acorn |
