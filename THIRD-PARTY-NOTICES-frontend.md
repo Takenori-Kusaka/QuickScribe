@@ -19,13 +19,13 @@ QuickScribe の配布物（WebView UI）には以下のオープンソースが�
 | `@jridgewell/sourcemap-codec@1.6.0` | MIT | Justin Ridgewell — https://github.com/jridgewell/sourcemaps |
 | `@jridgewell/trace-mapping@0.3.31` | MIT | Justin Ridgewell — https://github.com/jridgewell/sourcemaps |
 | `@sveltejs/acorn-typescript@1.0.13` | MIT | tyrealhu and the Svelte team — https://github.com/sveltejs/acorn-typescript |
-| `@tauri-apps/api@2.12.0` | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
-| `@tauri-apps/plugin-autostart@2.5.1` | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
-| `@tauri-apps/plugin-dialog@2.7.3` | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
-| `@tauri-apps/plugin-global-shortcut@2.3.2` | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
-| `@tauri-apps/plugin-notification@2.4.0` | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
-| `@tauri-apps/plugin-process@2.3.1` | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
-| `@tauri-apps/plugin-updater@2.12.0` | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
+| `@tauri-apps/api@2.12.1` | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
+| `@tauri-apps/plugin-autostart@2.7.0` | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
+| `@tauri-apps/plugin-dialog@2.8.1` | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
+| `@tauri-apps/plugin-global-shortcut@2.4.0` | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
+| `@tauri-apps/plugin-notification@2.6.0` | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
+| `@tauri-apps/plugin-process@2.4.0` | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
+| `@tauri-apps/plugin-updater@2.13.1` | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
 | `@types/estree@1.0.9` | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
 | `@typescript-eslint/types@8.67.0` | MIT | https://github.com/typescript-eslint/typescript-eslint |
 | `acorn@8.19.2` | MIT | https://github.com/acornjs/acorn |
