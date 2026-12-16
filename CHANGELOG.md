@@ -5,6 +5,13 @@
 v0.6.4 以降は [release-please](https://github.com/googleapis/release-please) が
 Conventional Commits から自動生成します（#400）。以下は導入前の主な履歴の要約です。
 
+## [1.14.2](https://github.com/Takenori-Kusaka/QuickScribe/compare/v1.14.1...v1.14.2) (2026-12-16)
+
+
+### 🐛 修正 / Bug Fixes
+
+* **ci:** run workflows on Node 22 to satisfy jsdom 30 / undici 8 engines ([#782](https://github.com/Takenori-Kusaka/QuickScribe/issues/782)) ([c3863f8](https://github.com/Takenori-Kusaka/QuickScribe/commit/c3863f8f2e537a74c41d8686c8d7d1273da95da1))
+
 ## [1.14.1](https://github.com/Takenori-Kusaka/QuickScribe/compare/v1.14.0...v1.14.1) (2026-10-10)
 
 
