@@ -28,7 +28,7 @@ QuickScribe の配布物（WebView UI）には以下のオープンソースが�
 | `@tauri-apps/plugin-updater@2.12.0` | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
 | `@types/estree@1.0.9` | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
 | `@typescript-eslint/types@8.67.0` | MIT | https://github.com/typescript-eslint/typescript-eslint |
-| `acorn@8.19.0` | MIT | https://github.com/acornjs/acorn |
+| `acorn@8.19.2` | MIT | https://github.com/acornjs/acorn |
 | `aria-query@5.3.1` | Apache-2.0 | Jesse Beach — https://github.com/A11yance/aria-query |
 | `axobject-query@4.1.0` | Apache-2.0 | Jesse Beach — https://github.com/A11yance/axobject-query |
 | `cli-color@2.0.4` | ISC | Mariusz Nowak — https://github.com/medikoo/cli-color |
@@ -37,6 +37,7 @@ QuickScribe の配布物（WebView UI）には以下のオープンソースが�
 | `decimal.js@10.6.0` | MIT | Michael Mclaughlin — https://github.com/MikeMcl/decimal.js |
 | `deepmerge@4.3.1` | MIT | https://github.com/TehShrike/deepmerge |
 | `devalue@5.9.4` | MIT | https://github.com/sveltejs/devalue |
+| `devalue@6.0.4` | MIT | https://github.com/sveltejs/devalue |
 | `es5-ext@0.10.64` | ISC | Mariusz Nowak — https://github.com/medikoo/es5-ext |
 | `es6-iterator@2.0.3` | MIT | Mariusz Nowak — https://github.com/medikoo/es6-iterator |
 | `es6-symbol@3.1.4` | ISC | Mariusz Nowak — https://github.com/medikoo/es6-symbol |
@@ -44,7 +45,7 @@ QuickScribe の配布物（WebView UI）には以下のオープンソースが�
 | `esbuild@0.28.1` | MIT | https://github.com/evanw/esbuild |
 | `esm-env@1.2.2` | MIT | Ben McCann — https://github.com/benmccann/esm-env |
 | `esniff@2.0.1` | ISC | Mariusz Nowak — https://github.com/medikoo/esniff |
-| `esrap@2.4.0` | MIT | https://github.com/sveltejs/esrap |
+| `esrap@2.4.2` | MIT | https://github.com/sveltejs/esrap |
 | `estree-walker@2.0.2` | MIT | Rich Harris — https://github.com/Rich-Harris/estree-walker |
 | `event-emitter@0.3.5` | MIT | Mariusz Nowak — https://github.com/medikoo/event-emitter |
 | `ext@1.7.0` | ISC | Mariusz Nowak — https://github.com/medikoo/es5-ext.git#ext |
@@ -61,11 +62,11 @@ QuickScribe の配布物（WebView UI）には以下のオープンソースが�
 | `next-tick@1.1.0` | ISC | Mariusz Nowak — https://github.com/medikoo/next-tick |
 | `sade@1.8.1` | MIT | Luke Edwards — https://github.com/lukeed/sade |
 | `svelte-i18n@4.0.1` | MIT | Christian Kaisermann — https://github.com/kaisermann/svelte-i18n |
-| `svelte@5.57.2` | MIT | https://github.com/sveltejs/svelte |
+| `svelte@5.61.1` | MIT | https://github.com/sveltejs/svelte |
 | `timers-ext@0.1.8` | ISC | Mariusz Nowak — https://github.com/medikoo/timers-ext |
 | `tiny-glob@0.2.9` | MIT | Terkel Gjervig — https://github.com/terkelg/tiny-glob |
 | `tslib@2.8.1` | 0BSD | Microsoft Corp. — https://github.com/Microsoft/tslib |
 | `type@2.7.3` | ISC | Mariusz Nowak — https://github.com/medikoo/type |
 | `zimmerframe@1.1.4` | MIT | https://github.com/sveltejs/zimmerframe |
 
-_合計 59 パッケージ。すべて MIT / Apache-2.0 等のパーミッシブライセンス（コピーレフトなし）。_
+_合計 60 パッケージ。すべて MIT / Apache-2.0 等のパーミッシブライセンス（コピーレフトなし）。_
