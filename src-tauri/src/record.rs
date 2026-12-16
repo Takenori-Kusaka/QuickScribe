@@ -190,7 +190,7 @@ fn list_loopback_sources() -> Vec<AudioSource> {
             Ok(e) => e,
             Err(_) => return out,
         };
-        let collection = match enumerator.get_device_collection(&Direction::Render) {
+        let collection = match enumerator.get_device_collection(Direction::Render) {
             Ok(c) => c,
             Err(_) => return out,
         };
@@ -408,8 +408,8 @@ fn start_loopback(device_id: Option<String>) -> Result<Capture, String> {
         let device = match device_id.filter(|s| !s.trim().is_empty()) {
             Some(id) => enumerator
                 .get_device(&id)
-                .or_else(|_| enumerator.get_default_device(&Direction::Render)),
-            None => enumerator.get_default_device(&Direction::Render),
+                .or_else(|_| enumerator.get_default_device(Direction::Render)),
+            None => enumerator.get_default_device(Direction::Render),
         };
         let device = match device {
             Ok(d) => d,
@@ -447,7 +447,7 @@ fn start_loopback(device_id: Option<String>) -> Result<Capture, String> {
             autoconvert: true,
             buffer_duration_hns: def_time,
         };
-        if let Err(e) = audio_client.initialize_client(&format, &Direction::Capture, &mode) {
+        if let Err(e) = audio_client.initialize_client(&format, Direction::Capture, mode, None) {
             let _ = cfg_tx.send(Err(crate::errcode::ec(crate::errcode::E_LOOPBACK_INIT, e)));
             return;
         }
