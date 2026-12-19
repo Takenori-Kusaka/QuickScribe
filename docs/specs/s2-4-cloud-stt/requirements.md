@@ -42,3 +42,12 @@ Scenario: Groqで文字起こし (R2,R4)
 ## 範囲（ADR-0006: 段階）
 - Phase A: Groq + OpenAI（OpenAI互換1パス）。Phase B: Deepgram + Azure。**S2.4の主要スコープ完了。**
 - 長尺(>~13分=25MB超 ※Groq/OpenAI)のOpus/分割は後続（Deepgram 2GB/Azure 500MBは余裕）。
+
+## Phase C（ADR-0036）: Gemini Transcribe
+- **R7（event）**: When the user selects Gemini and provides an API key, the system shall send the audio as Ogg Opus (24kbps) inlineData to `models/gemini-transcribe-1:generateContent` with `audioTranscriptionConfig.mode=VERBATIM` and use `parts[].audioTranscription.text`.
+- **R8（ubiquitous・ニュアンス保持）**: The system shall never request `SMART` mode（フィラー・言い淀みを削除させない）。
+- **R9（unwanted）**: If the base64 audio exceeds 100MB, then the system shall not send it and return `E_CLOUD_STT_TOO_LARGE`.
+- **R10（event）**: When timestamps are requested, the system shall request `wordTimestamp` and emit `[HH:MM:SS]` lines split at sentence ends.
+- **R11（ubiquitous・透明性）**: While Gemini is selected, the settings UI shall warn that the free tier may use submitted audio for product improvement and human review.
+
+テスト（stt.rs）: `base64_matches_rfc4648_vectors` / `gemini_request_is_verbatim_with_bcp47_language` / `gemini_request_auto_language_and_timestamps` / `gemini_response_joins_parts_with_newline` / `gemini_response_timestamps_split_by_sentence` / `gemini_engine_http_paths`（モック）/ `gemini_engine_live`（手動・実キー, 2026-12-19 疎通確認済み）。
