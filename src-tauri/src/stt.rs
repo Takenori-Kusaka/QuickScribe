@@ -176,9 +176,10 @@ pub struct ChunkSpec {
     pub own_end_cs: i64,
 }
 
-/// 音声を `chunk_secs` 長・`overlap_secs` 重なりで分割する計画を返す（純粋関数・テスト対象 / #600）。
-/// 各チャンクを個別に whisper へ渡すことで長尺末尾の欠落を防ぐ。担当区間 `[own_start_cs, own_end_cs)`
-/// は隣接チャンクの重なりの中点で境界を引き、overlap 領域の重複出力を決定的に排除する。
+/// 音声を `chunk_secs` 長・`overlap_secs` 以上の重なりで分割する計画を返す（純粋関数・テスト対象 / #600）。
+/// 各チャンクを個別に whisper へ渡すことで長尺末尾の欠落を防ぐ。全チャンクを `chunk_secs` 長に揃えて
+/// 等間隔に置く（短い最終チャンクでの幻覚を防ぐ / #799）。担当区間 `[own_start_cs, own_end_cs)`
+/// は隣接チャンクの実際の重なりの中点で境界を引き、overlap 領域の重複出力を決定的に排除する。
 /// `total` が `chunk_secs` 以下なら単一チャンク＝従来動作（短尺は無回帰）。
 pub fn chunk_plan(total: usize, sr: u32, chunk_secs: f64, overlap_secs: f64) -> Vec<ChunkSpec> {
     if total == 0 {
@@ -190,43 +191,47 @@ pub fn chunk_plan(total: usize, sr: u32, chunk_secs: f64, overlap_secs: f64) -> 
     // (overlap>=chunk)での stride≒1サンプル→チャンク爆発を防ぐ（レビュー指摘）。overlap>50%は無意味。
     let overlap_n = ((overlap_secs.max(0.0) * sr_f).round() as usize).min(chunk_n / 2);
     let stride_n = (chunk_n - overlap_n).max(1);
-    // half_overlap は「実際に stride に使う clamp 後の overlap_n」から導出する（生の overlap_secs から
-    // 導くと overlap>=chunk の病的入力で担当境界が実 overlap 領域外へずれる / レビュー指摘 Finding3）。
-    let half_overlap_cs = ((overlap_n as f64 / sr_f / 2.0) * 100.0).round() as i64;
     let to_cs = |sample: usize| ((sample as f64 / sr_f) * 100.0).round() as i64;
 
-    let mut specs: Vec<ChunkSpec> = Vec::new();
-    let mut start = 0usize;
-    loop {
-        let end = (start + chunk_n).min(total);
-        specs.push(ChunkSpec {
-            start,
-            end,
-            offset_cs: to_cs(start),
+    if total <= chunk_n {
+        return vec![ChunkSpec {
+            start: 0,
+            end: total,
+            offset_cs: 0,
             own_start_cs: 0,
-            own_end_cs: 0,
-        });
-        if end >= total {
-            break;
-        }
-        start += stride_n;
+            own_end_cs: i64::MAX,
+        }];
     }
+    // 必要チャンク数は stride で敷き詰めた場合と同じ。開始位置は [0, total-chunk] に等間隔で配置し、
+    // **全チャンクを chunk 長に揃える**（最終チャンクが数秒だけになると、ほぼ無音の短い入力で whisper が
+    // 幻覚する / #799）。重なりは overlap 以上になる。
+    let span = total - chunk_n;
+    let n = span.div_ceil(stride_n) + 1;
+    let mut specs: Vec<ChunkSpec> = (0..n)
+        .map(|i| {
+            let start = ((span as f64) * (i as f64) / ((n - 1) as f64)).round() as usize;
+            ChunkSpec {
+                start,
+                end: start + chunk_n,
+                offset_cs: to_cs(start),
+                own_start_cs: 0,
+                own_end_cs: 0,
+            }
+        })
+        .collect();
 
-    // 担当区間を埋める: 先頭は0から、以降は自チャンク先頭＋overlap中点。終端は次チャンクの担当開始。
-    let n = specs.len();
+    // 担当区間: 隣接チャンクの実際の重なり [次の先頭, 前の末尾] の中点で切る。先頭は0から、最終は無限大まで。
     for i in 0..n {
-        let own_start = if i == 0 {
+        specs[i].own_start_cs = if i == 0 {
             0
         } else {
-            specs[i].offset_cs + half_overlap_cs
+            (specs[i].offset_cs + to_cs(specs[i - 1].end)) / 2
         };
-        let own_end = if i + 1 < n {
-            specs[i + 1].offset_cs + half_overlap_cs
+        specs[i].own_end_cs = if i + 1 < n {
+            (specs[i + 1].offset_cs + to_cs(specs[i].end)) / 2
         } else {
             i64::MAX
         };
-        specs[i].own_start_cs = own_start;
-        specs[i].own_end_cs = own_end;
     }
     specs
 }
@@ -942,16 +947,18 @@ mod tests {
 
     #[test]
     fn chunk_plan_long_audio_splits_with_stride_and_overlap() {
-        // 60秒 / chunk=24s overlap=2s → stride=22s。開始: 0, 22, 44(→60で終端)。
+        // 60秒 / chunk=24s overlap=2s → 必要数 ceil((60-24)/22)+1=3。開始は等間隔: 0, 18, 36。
+        // 全チャンクが chunk 長(24s)＝最終チャンクも十分な文脈を持つ(#799: 短い末尾チャンクの幻覚防止)。
         let sr = 16000;
         let total = sr as usize * 60;
         let specs = chunk_plan(total, sr, 24.0, 2.0);
-        assert_eq!(specs.len(), 3, "0-24 / 22-46 / 44-60 の3チャンク");
+        assert_eq!(specs.len(), 3, "0-24 / 18-42 / 36-60 の3チャンク");
         assert_eq!(specs[0].start, 0);
-        assert_eq!(specs[1].start, sr as usize * 22);
-        assert_eq!(specs[2].start, sr as usize * 44);
-        // 各チャンクは chunk 長 or 末尾まで。
-        assert_eq!(specs[0].end, sr as usize * 24);
+        assert_eq!(specs[1].start, sr as usize * 18);
+        assert_eq!(specs[2].start, sr as usize * 36);
+        for s in &specs {
+            assert_eq!(s.end - s.start, sr as usize * 24, "全チャンクが chunk 長");
+        }
         assert_eq!(specs[2].end, total, "最終チャンクは末尾まで（末尾を落とさない）");
     }
 
@@ -968,8 +975,8 @@ mod tests {
             );
         }
         assert_eq!(specs.last().unwrap().own_end_cs, i64::MAX);
-        // overlap中点で切れている: chunk1 は offset(22s=2200cs)+overlap/2(100cs)=2300cs から担当。
-        assert_eq!(specs[1].own_start_cs, 2200 + 100);
+        // 実際の重なり [18s, 24s) の中点 21s から chunk1 が担当する。
+        assert_eq!(specs[1].own_start_cs, 2100);
     }
 
     #[test]
@@ -1011,13 +1018,30 @@ mod tests {
     }
 
     #[test]
-    fn chunk_plan_zero_overlap_boundaries_at_offsets() {
+    fn chunk_plan_boundaries_lie_inside_actual_overlap() {
+        // 担当境界は隣接チャンクの実際の重なり [次の先頭, 前の末尾] の中点にある。
         let sr = 16000;
-        let specs = chunk_plan(sr as usize * 50, sr, 24.0, 0.0);
-        // overlap=0 → stride=24s。担当境界はチャンク先頭時刻に一致。
-        for w in specs.windows(2) {
-            assert_eq!(w[0].own_end_cs, w[1].offset_cs);
+        for (secs, ov) in [(50usize, 0.0), (61, 4.0), (300, 4.0)] {
+            let specs = chunk_plan(sr as usize * secs, sr, 24.0, ov);
+            for w in specs.windows(2) {
+                let next_start_cs = w[1].offset_cs;
+                let prev_end_cs = ((w[0].end as f64 / sr as f64) * 100.0).round() as i64;
+                assert!(next_start_cs <= w[0].own_end_cs && w[0].own_end_cs <= prev_end_cs);
+                assert_eq!(w[0].own_end_cs, (next_start_cs + prev_end_cs) / 2);
+            }
         }
+    }
+
+    #[test]
+    fn chunk_plan_tiny_tail_does_not_create_short_last_chunk() {
+        // 実測(#799): 24.48s の音声で末尾 4.48s だけのチャンクができ、ほぼ無音の短いチャンクで
+        // whisper が「ご視聴ありがとうございました」を幻覚した。最終チャンクも chunk 長を保つ。
+        let sr = 16000;
+        let total = (sr as f64 * 24.48) as usize;
+        let specs = chunk_plan(total, sr, 24.0, 4.0);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[1].end, total);
+        assert_eq!(specs[1].end - specs[1].start, sr as usize * 24, "最終チャンクも 24s");
     }
 
     // ─── #799 チャンク先頭セグメントの欠落 ───
