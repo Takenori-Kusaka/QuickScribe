@@ -253,33 +253,40 @@ pub fn trim_chunk_overlap<'a>(prev: &str, seg: &'a str) -> &'a str {
     const HEAD: usize = 60;
     const MIN_MATCH: usize = 4;
     const SLACK: usize = 8;
-    let p: Vec<char> = prev.chars().collect();
+    // 比較は空白を除き ASCII 小文字化して行う（隣接チャンクで「生成AIは」/「生成 ai は」の揺れがある）。
+    let norm = |c: char| c.to_ascii_lowercase();
+    let p: Vec<char> = prev.chars().filter(|c| !c.is_whitespace()).map(norm).collect();
     let p = &p[p.len().saturating_sub(TAIL)..];
-    let s_idx: Vec<(usize, char)> = seg.char_indices().take(HEAD).collect();
-    if p.is_empty() || s_idx.is_empty() {
+    // seg 側は元の byte 位置を保持して、切る位置を原文に戻せるようにする。
+    let s: Vec<(usize, char)> = seg
+        .char_indices()
+        .filter(|(_, c)| !c.is_whitespace())
+        .map(|(i, c)| (i + c.len_utf8(), norm(c)))
+        .take(HEAD)
+        .collect();
+    if p.is_empty() || s.is_empty() {
         return seg;
     }
-    // 最長共通部分文字列（60x60 の DP）。同長なら前テキストのより末尾側を優先。
-    let (n, m) = (p.len(), s_idx.len());
+    // 共通部分文字列の DP。採用するのは「前テキスト末尾から SLACK 文字以内で終わる」一致のうち最長のもの
+    // （全体の最長一致が末尾から遠い場合でも、末尾近くの重なりを取り逃がさない）。
+    let (n, m) = (p.len(), s.len());
     let mut dp = vec![0usize; (n + 1) * (m + 1)];
-    let (mut best, mut best_pi, mut best_sj) = (0usize, 0usize, 0usize);
+    let (mut best, mut best_sj) = (0usize, 0usize);
     for i in 1..=n {
         for j in 1..=m {
-            if p[i - 1] == s_idx[j - 1].1 {
+            if p[i - 1] == s[j - 1].1 {
                 let v = dp[(i - 1) * (m + 1) + (j - 1)] + 1;
                 dp[i * (m + 1) + j] = v;
-                if v > best || (v == best && i > best_pi) {
+                if i + SLACK >= n && v > best {
                     best = v;
-                    best_pi = i;
                     best_sj = j;
                 }
             }
         }
     }
-    if best >= MIN_MATCH && best_pi + SLACK >= n {
-        // 一致の終わり（s_idx[best_sj-1] の次の文字）から後ろを残す。
-        let (byte, ch) = s_idx[best_sj - 1];
-        return &seg[byte + ch.len_utf8()..];
+    if best >= MIN_MATCH {
+        // 一致の最後の文字の直後（原文の byte 位置）から後ろを残す。
+        return &seg[s[best_sj - 1].0..];
     }
     seg
 }
@@ -1090,6 +1097,23 @@ mod tests {
         let prev2 = "これはテストですが、続きがかなり長く続いていきます";
         let seg2 = "これはテストの続きです";
         assert_eq!(trim_chunk_overlap(prev2, seg2), seg2);
+    }
+
+    #[test]
+    fn trim_chunk_overlap_ignores_whitespace_and_ascii_case() {
+        // 実測(#799): 同じ音声でも隣接チャンクで「生成AIは」「生成 ai は」、「ようにして きたり」
+        // のように空白・大小文字が揺れる。比較では無視して重なりを検出する。
+        let prev = "いちいち生成相手に言わなくてもいいし逆に生成AIはそのデータを毎日";
+        let seg = "に言わなくてもいいし逆に生成 ai はそのデータを毎回読んでくれる";
+        assert_eq!(trim_chunk_overlap(prev, seg), "回読んでくれる");
+    }
+
+    #[test]
+    fn trim_chunk_overlap_prefers_match_near_prev_end() {
+        // 最長一致が前テキスト末尾から遠く、末尾近くに短い一致がある場合は末尾近くの一致で切る。
+        let prev = "コンパクトにあの決断ができるようにして きたりとかいろんな形で再産性向上";
+        let seg = "あの決断ができるようにしてきたりとかいろんな形で生産性向上っていう";
+        assert_eq!(trim_chunk_overlap(prev, seg), "生産性向上っていう");
     }
 
     #[test]
