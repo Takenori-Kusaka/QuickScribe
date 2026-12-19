@@ -149,6 +149,7 @@
     "tip_stt_warn_1": "⚠ クラウド文字起こしは",
     "tip_stt_warn_strong": "音声を端末外（{provider}）へ送信",
     "tip_stt_warn_2": "します。各社は既定でAPI音声を学習利用しないと明言していますが、プライバシー重視なら「ローカル」をお使いください。鍵はこの端末の安全な保管領域に保存されます。",
+    "tip_stt_warn_gemini_free": "⚠ Gemini API の無料枠（課金未設定のプロジェクト）では、送信した音声が Google の製品改善に使われ、人がレビューする場合があります。日記などの個人的な音声は、課金を有効にしたプロジェクトのキーでのみ使ってください。",
     "tip_whisper_1": "ローカルの whisper で端末内完結（音声は外部送信されません）。日本語中心なら ",
     "tip_whisper_2": " が高精度です。選んだモデルは初回録音時に自動ダウンロードします（大きいモデルは時間がかかります）。",
     "tip_model_download": "モデルは初回利用時に自動ダウンロードされ端末内に保存されます（アプリには同梱されません）。表示のサイズはダウンロード容量の目安です。",
@@ -281,19 +282,22 @@
       "groq": "Groq (whisper-large-v3-turbo・高速・安価)",
       "openai": "OpenAI (gpt-4o-transcribe)",
       "deepgram": "Deepgram (nova-3)",
-      "azure": "Azure AI Speech (fast transcription)"
+      "azure": "Azure AI Speech (fast transcription)",
+      "gemini": "Google Gemini Transcribe (gemini-transcribe-1・高精度・フィラー保持)"
     },
     "stt_key_ph": {
       "groq": "gsk_...",
       "openai": "sk-...",
       "deepgram": "Deepgram APIキー",
-      "azure": "Azure Speech リソースキー"
+      "azure": "Azure Speech リソースキー",
+      "gemini": "AIza...（Google AI Studio のAPIキー）"
     },
     "stt_model_ph": {
       "groq": "whisper-large-v3-turbo",
       "openai": "gpt-4o-transcribe",
       "deepgram": "nova-3",
-      "azure": "（不要）"
+      "azure": "（不要）",
+      "gemini": "gemini-transcribe-1"
     },
     "styles": {
       "structured": {
@@ -420,6 +424,7 @@
       "E_CLOUD_STT_HTTP": "クラウドSTTの通信に失敗しました: {detail}",
       "E_CLOUD_STT_STATUS": "クラウドSTTエラー: {detail}",
       "E_CLOUD_STT_PARSE": "クラウドSTT応答の解析に失敗しました: {detail}",
+      "E_CLOUD_STT_TOO_LARGE": "音声が大きすぎてクラウドSTTに一括送信できません（約6時間を超える録音は分割してください）。",
       "E_AZURE_NO_RESOURCE": "Azureのリソース名が未設定です（設定から入力してください）。",
       "E_MODEL_DOWNLOAD": "モデルのダウンロードに失敗しました: {detail}",
       "E_SIGV4_PARAMS": "SigV4パラメータの構築に失敗しました: {detail}",

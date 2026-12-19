@@ -149,6 +149,7 @@
     "tip_stt_warn_1": "⚠ La transcripción en la nube ",
     "tip_stt_warn_strong": "envía el audio fuera de tu dispositivo (a {provider})",
     "tip_stt_warn_2": ". Cada proveedor declara que no usa el audio de la API para entrenar de forma predeterminada, pero si la privacidad te importa usa «Local». Las claves se guardan en el almacenamiento seguro de este dispositivo.",
+    "tip_stt_warn_gemini_free": "⚠ En el nivel gratuito de la API de Gemini (proyectos sin facturación), el audio enviado puede usarse para mejorar los productos de Google y ser revisado por personas. Para audio personal como un diario, usa una clave de un proyecto con facturación habilitada.",
     "tip_whisper_1": "El whisper local se ejecuta por completo en el dispositivo (el audio nunca se envía fuera). Para contenido mayormente en japonés, ",
     "tip_whisper_2": " es muy preciso. El modelo elegido se descarga automáticamente en la primera grabación (los modelos grandes tardan).",
     "tip_model_download": "Los modelos se descargan al usarse por primera vez y se guardan en tu dispositivo (no vienen con la app). El tamaño mostrado es el tamaño de descarga aproximado.",
@@ -281,19 +282,22 @@
       "groq": "Groq (whisper-large-v3-turbo, rápido y económico)",
       "openai": "OpenAI (gpt-4o-transcribe)",
       "deepgram": "Deepgram (nova-3)",
-      "azure": "Azure AI Speech (fast transcription)"
+      "azure": "Azure AI Speech (fast transcription)",
+      "gemini": "Google Gemini Transcribe (gemini-transcribe-1, alta precisión, conserva muletillas)"
     },
     "stt_key_ph": {
       "groq": "gsk_...",
       "openai": "sk-...",
       "deepgram": "Clave API de Deepgram",
-      "azure": "Clave del recurso de Azure Speech"
+      "azure": "Clave del recurso de Azure Speech",
+      "gemini": "AIza... (clave de API de Google AI Studio)"
     },
     "stt_model_ph": {
       "groq": "whisper-large-v3-turbo",
       "openai": "gpt-4o-transcribe",
       "deepgram": "nova-3",
-      "azure": "(no necesario)"
+      "azure": "(no necesario)",
+      "gemini": "gemini-transcribe-1"
     },
     "styles": {
       "structured": {
@@ -420,6 +424,7 @@
       "E_CLOUD_STT_HTTP": "Falló la comunicación con el STT en la nube: {detail}",
       "E_CLOUD_STT_STATUS": "Error del STT en la nube: {detail}",
       "E_CLOUD_STT_PARSE": "No se pudo analizar la respuesta del STT en la nube: {detail}",
+      "E_CLOUD_STT_TOO_LARGE": "El audio es demasiado grande para enviarlo a STT en la nube en una sola solicitud (divide grabaciones de más de unas 6 horas).",
       "E_AZURE_NO_RESOURCE": "El nombre del recurso de Azure no está configurado (introdúcelo en Ajustes).",
       "E_MODEL_DOWNLOAD": "No se pudo descargar el modelo: {detail}",
       "E_SIGV4_PARAMS": "No se pudieron construir los parámetros de SigV4: {detail}",
