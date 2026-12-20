@@ -90,7 +90,14 @@ export const KEY_PLACEHOLDER_KEYS: Record<Provider, string> = Object.fromEntries
 export type SttProvider = "local" | "groq" | "openai" | "deepgram" | "azure" | "gemini";
 
 /** STTプロバイダの表示順(SSOT)。ラベルは catalog.stt.* で解決する。 */
-export const STT_PROVIDERS: SttProvider[] = ["local", "gemini", "groq", "openai", "deepgram", "azure"];
+export const STT_PROVIDERS: SttProvider[] = [
+  "local",
+  "gemini",
+  "groq",
+  "openai",
+  "deepgram",
+  "azure",
+];
 
 export const STT_LABEL_KEYS: Record<SttProvider, string> = Object.fromEntries(
   STT_PROVIDERS.map((p) => [p, `catalog.stt.${p}`]),
