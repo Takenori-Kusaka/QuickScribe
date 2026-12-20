@@ -74,7 +74,6 @@ pub const E_CLOUD_STT_HTTP: &str = "E_CLOUD_STT_HTTP";
 pub const E_CLOUD_STT_STATUS: &str = "E_CLOUD_STT_STATUS";
 pub const E_CLOUD_STT_PARSE: &str = "E_CLOUD_STT_PARSE";
 pub const E_CLOUD_STT_TOO_LARGE: &str = "E_CLOUD_STT_TOO_LARGE";
-pub const E_AZURE_NO_RESOURCE: &str = "E_AZURE_NO_RESOURCE";
 pub const E_NO_AUDIO_TRACK: &str = "E_NO_AUDIO_TRACK";
 pub const E_STT_MODEL_PATH: &str = "E_STT_MODEL_PATH";
 
@@ -202,7 +201,6 @@ pub const ALL: &[&str] = &[
     E_CLOUD_STT_STATUS,
     E_CLOUD_STT_PARSE,
     E_CLOUD_STT_TOO_LARGE,
-    E_AZURE_NO_RESOURCE,
     E_NO_AUDIO_TRACK,
     E_STT_MODEL_PATH,
     E_MODEL_DOWNLOAD,

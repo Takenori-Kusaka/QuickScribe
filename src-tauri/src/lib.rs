@@ -122,7 +122,6 @@ struct SttSettings {
     provider: String,
     model: String,
     api_key: String,
-    azure_resource: String,
     /// GPU実行を無効化する(ユーザー設定 / ADR-0028)。既定 false=環境が許せばGPUを使う(速度最適)。
     /// 反転フラグなのは Default(false) を「GPU有効」に一致させるため。
     disable_gpu: bool,
@@ -151,7 +150,6 @@ fn set_stt_settings(
     provider: String,
     model: String,
     api_key: String,
-    azure_resource: Option<String>,
     use_gpu: Option<bool>,
     diarize: Option<bool>,
 ) -> Result<(), String> {
@@ -162,7 +160,6 @@ fn set_stt_settings(
     s.provider = provider;
     s.model = model;
     s.api_key = api_key;
-    s.azure_resource = azure_resource.unwrap_or_default();
     // 未指定(旧フロント)は既定=GPU有効のまま。明示 false のときだけ無効化(ADR-0028)。
     s.disable_gpu = !use_gpu.unwrap_or(true);
     // 話者特定は opt-in（未指定=無効）。ローカル whisper のみ実効（S2.5 / ADR-0031）。
@@ -437,7 +434,6 @@ fn transcribe_blocking_with_diarize<R: tauri::Runtime>(
         provider,
         model: stt.model,
         api_key: stt.api_key,
-        azure_resource: stt.azure_resource,
         model_path,
         use_gpu,
         speaker_turns,
@@ -1702,21 +1698,12 @@ mod tests {
         assert!(s.save_dir.is_none());
         assert_eq!(s.output_format, "md", "None は上書きしない");
 
-        set_stt_settings(
-            app.state(),
-            "azure".into(),
-            "m1".into(),
-            "k1".into(),
-            Some("res".into()),
-            None,
-            None,
-        )
-        .unwrap();
+        set_stt_settings(app.state(), "gemini".into(), "m1".into(), "k1".into(), None, None)
+            .unwrap();
         let st = current_stt_settings(app.handle());
-        assert_eq!(st.provider, "azure");
+        assert_eq!(st.provider, "gemini");
         assert_eq!(st.model, "m1");
         assert_eq!(st.api_key, "k1");
-        assert_eq!(st.azure_resource, "res");
     }
 
     #[test]
@@ -1833,13 +1820,13 @@ mod tests {
     fn stop_recording_pipeline_transcribes_and_saves_audio() {
         // 停止 → クラウドSTT(モック) → transcript保存 → 録音音声(opus)保存 の貫通検証。
         let (base, _) = serve(vec![Route::json(
-            "/v1/listen",
+            "gemini-transcribe-1:generateContent",
             200,
-            r#"{"results":{"channels":[{"alternatives":[{"transcript":"クラウド文字起こし"}]}]}}"#,
+            r#"{"candidates":[{"content":{"parts":[{"audioTranscription":{"text":"クラウド文字起こし"}}]}}]}"#,
         )]);
         let app = mock_app();
         let dir = tmp_dir("pipeline");
-        let _g = env_scope(&[("QS_TEST_DEEPGRAM_BASE", base.as_str())], &["QUICKSCRIBE_E2E"]);
+        let _g = env_scope(&[("QS_TEST_GEMINI_STT_BASE", base.as_str())], &["QUICKSCRIBE_E2E"]);
         set_save_settings(
             app.state(),
             Some(dir.to_string_lossy().into_owned()),
@@ -1849,7 +1836,7 @@ mod tests {
             Some("txt".into()),
         )
         .unwrap();
-        set_stt_settings(app.state(), "deepgram".into(), "".into(), "dk".into(), None, None, None)
+        set_stt_settings(app.state(), "gemini".into(), "".into(), "gk".into(), None, None)
             .unwrap();
         *app.state::<record::RecorderState>().current.lock().unwrap() =
             Some(record::test_recording(vec![(vec![0.2; 3200], 16000, 1)]));
@@ -1872,13 +1859,13 @@ mod tests {
         // 原音を落としたこと自体は record::tests が保証する（ここからは観測できない）。本テストは
         // 「文字起こしは従来どおり通る／音声ファイルは1つも作られない」という外形の据え置きを守る。
         let (base, _) = serve(vec![Route::json(
-            "/v1/listen",
+            "gemini-transcribe-1:generateContent",
             200,
-            r#"{"results":{"channels":[{"alternatives":[{"transcript":"クラウド文字起こし"}]}]}}"#,
+            r#"{"candidates":[{"content":{"parts":[{"audioTranscription":{"text":"クラウド文字起こし"}}]}}]}"#,
         )]);
         let app = mock_app();
         let dir = tmp_dir("no-audio");
-        let _g = env_scope(&[("QS_TEST_DEEPGRAM_BASE", base.as_str())], &["QUICKSCRIBE_E2E"]);
+        let _g = env_scope(&[("QS_TEST_GEMINI_STT_BASE", base.as_str())], &["QUICKSCRIBE_E2E"]);
         set_save_settings(
             app.state(),
             Some(dir.to_string_lossy().into_owned()),
@@ -1888,7 +1875,7 @@ mod tests {
             Some("txt".into()),
         )
         .unwrap();
-        set_stt_settings(app.state(), "deepgram".into(), "".into(), "dk".into(), None, None, None)
+        set_stt_settings(app.state(), "gemini".into(), "".into(), "gk".into(), None, None)
             .unwrap();
         *app.state::<record::RecorderState>().current.lock().unwrap() =
             Some(record::test_recording(vec![(vec![0.2; 3200], 16000, 1)]));
@@ -1914,13 +1901,13 @@ mod tests {
         // 文字起こし段階でエラー（モデルダウンロード失敗やSTTサーバエラー等）が発生しても、
         // save_audio が ON なら録音音声が失われず保存先に残ること。
         let (base, _) = serve(vec![Route {
-            path_contains: "/v1/listen",
+            path_contains: "gemini-transcribe-1:generateContent",
             status: 500,
             body: b"internal error".to_vec(),
         }]);
         let app = mock_app();
         let dir = tmp_dir("save-audio-err");
-        let _g = env_scope(&[("QS_TEST_DEEPGRAM_BASE", base.as_str())], &["QUICKSCRIBE_E2E"]);
+        let _g = env_scope(&[("QS_TEST_GEMINI_STT_BASE", base.as_str())], &["QUICKSCRIBE_E2E"]);
         set_save_settings(
             app.state(),
             Some(dir.to_string_lossy().into_owned()),
@@ -1930,7 +1917,7 @@ mod tests {
             Some("txt".into()),
         )
         .unwrap();
-        set_stt_settings(app.state(), "deepgram".into(), "".into(), "dk".into(), None, None, None)
+        set_stt_settings(app.state(), "gemini".into(), "".into(), "gk".into(), None, None)
             .unwrap();
         *app.state::<record::RecorderState>().current.lock().unwrap() =
             Some(record::test_recording(vec![(vec![0.2; 3200], 16000, 1)]));
@@ -1948,13 +1935,13 @@ mod tests {
         // 文字起こし段階でエラーが発生した場合、save_audio が OFF であっても、
         // 録音データと時間が失われないようレスキュー音声（rec-rescue-*.wav）が保存されること。
         let (base, _) = serve(vec![Route {
-            path_contains: "/v1/listen",
+            path_contains: "gemini-transcribe-1:generateContent",
             status: 500,
             body: b"internal error".to_vec(),
         }]);
         let app = mock_app();
         let dir = tmp_dir("rescue-audio-err");
-        let _g = env_scope(&[("QS_TEST_DEEPGRAM_BASE", base.as_str())], &["QUICKSCRIBE_E2E"]);
+        let _g = env_scope(&[("QS_TEST_GEMINI_STT_BASE", base.as_str())], &["QUICKSCRIBE_E2E"]);
         set_save_settings(
             app.state(),
             Some(dir.to_string_lossy().into_owned()),
@@ -1964,7 +1951,7 @@ mod tests {
             Some("txt".into()),
         )
         .unwrap();
-        set_stt_settings(app.state(), "deepgram".into(), "".into(), "dk".into(), None, None, None)
+        set_stt_settings(app.state(), "gemini".into(), "".into(), "gk".into(), None, None)
             .unwrap();
         *app.state::<record::RecorderState>().current.lock().unwrap() =
             Some(record::test_recording(vec![(vec![0.2; 3200], 16000, 1)]));
@@ -2029,13 +2016,13 @@ mod tests {
         // マルチジョブ(ADR-0026 #621): 文字起こし中に次の録音を停止しても、
         // 前ジョブは消えず両方が逐次処理され結果が保存される（取りこぼさない）。
         let (base, _) = serve(vec![Route::json(
-            "/v1/listen",
+            "gemini-transcribe-1:generateContent",
             200,
-            r#"{"results":{"channels":[{"alternatives":[{"transcript":"複数ジョブ"}]}]}}"#,
+            r#"{"candidates":[{"content":{"parts":[{"audioTranscription":{"text":"複数ジョブ"}}]}}]}"#,
         )]);
         let app = mock_app();
         let dir = tmp_dir("multi-job");
-        let _g = env_scope(&[("QS_TEST_DEEPGRAM_BASE", base.as_str())], &["QUICKSCRIBE_E2E"]);
+        let _g = env_scope(&[("QS_TEST_GEMINI_STT_BASE", base.as_str())], &["QUICKSCRIBE_E2E"]);
         set_save_settings(
             app.state(),
             Some(dir.to_string_lossy().into_owned()),
@@ -2045,7 +2032,7 @@ mod tests {
             Some("txt".into()),
         )
         .unwrap();
-        set_stt_settings(app.state(), "deepgram".into(), "".into(), "dk".into(), None, None, None)
+        set_stt_settings(app.state(), "gemini".into(), "".into(), "gk".into(), None, None)
             .unwrap();
         // 2 本の録音を連続で停止＝2 ジョブをキュー投入。
         for _ in 0..2 {
@@ -2097,11 +2084,11 @@ mod tests {
         assert!(err.starts_with(errcode::E_FILE_OPEN), "{err}");
         // 成功: WAV → デコード → クラウドSTT(モック) → keep_text で保存。
         let (base, _) = serve(vec![Route::json(
-            "/v1/listen",
+            "gemini-transcribe-1:generateContent",
             200,
-            r#"{"results":{"channels":[{"alternatives":[{"transcript":"ファイル入力の本文"}]}]}}"#,
+            r#"{"candidates":[{"content":{"parts":[{"audioTranscription":{"text":"ファイル入力の本文"}}]}}]}"#,
         )]);
-        let _g = set_envs(&[("QS_TEST_DEEPGRAM_BASE", base.as_str())]);
+        let _g = set_envs(&[("QS_TEST_GEMINI_STT_BASE", base.as_str())]);
         let dir = tmp_dir("file-in");
         set_save_settings(
             app.state(),
@@ -2112,7 +2099,7 @@ mod tests {
             Some("txt".into()),
         )
         .unwrap();
-        set_stt_settings(app.state(), "deepgram".into(), "".into(), "dk".into(), None, None, None)
+        set_stt_settings(app.state(), "gemini".into(), "".into(), "gk".into(), None, None)
             .unwrap();
         let wav = audio_save::save_wav(&vec![0.1; 1600], 16000, 1, &dir, "input").unwrap();
         let text = tauri::async_runtime::block_on(transcribe_file(
@@ -2694,7 +2681,6 @@ fn run_cli_commands(parsed: &CliArgs) -> Result<(), String> {
             provider: "local".to_string(),
             model: model_id.to_string(),
             api_key: "".to_string(),
-            azure_resource: "".to_string(),
             model_path,
             use_gpu,
             speaker_turns: Vec::new(),

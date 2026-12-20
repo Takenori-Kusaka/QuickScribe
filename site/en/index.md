@@ -32,7 +32,7 @@ features:
     details: Tag your entries and search or filter your journal. The AI reads across multiple entries to surface recurring themes and your next step.
   - icon: 🧩
     title: On your terms
-    details: Transcribe with local whisper / kotoba-whisper or cloud (Groq, OpenAI, Deepgram, Azure). Bring your own key for the refinement LLM. Keys are stored in your OS secure storage.
+    details: Transcribe with local whisper or cloud (Google Gemini Transcribe). Bring your own key for the refinement LLM. Keys are stored in your OS secure storage.
 ---
 
 ## What is QuickScribe
