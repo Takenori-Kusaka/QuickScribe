@@ -51,6 +51,8 @@ jobs:
       # 並行だと read-modify-write が競合するため直列化する。
       max-parallel: 1
       matrix:
+        # exclude は include より先に評価されるため、絞り込み対象の label を基底軸に置く。
+        label: [linux-x64, windows-x64, windows-arm64]
         include:
           - os: ubuntu-22.04
             label: linux-x64
