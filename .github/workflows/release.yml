@@ -12,16 +12,12 @@ on:
       - "v*"
   # 3) 手動再実行(workflow_dispatch)。既存リリースの一部アーキだけ失敗したときに、
   #    ワークフロー修正後のビルドでアセットを補う(v1.15.0 の Windows 失敗で追加)。
+  #    全アーキを再ビルドする。既存アセットは同名で置き換わる(v1.15.0 で確認済み)。
   workflow_dispatch:
     inputs:
       tag:
         description: "アセットを添付する既存リリースのタグ(vX.Y.Z)"
         required: true
-        type: string
-      only:
-        description: "ビルドするアーキ(all / linux-x64 / windows-x64 / windows-arm64)"
-        required: false
-        default: "all"
         type: string
   workflow_call:
     inputs:
@@ -51,8 +47,6 @@ jobs:
       # 並行だと read-modify-write が競合するため直列化する。
       max-parallel: 1
       matrix:
-        # exclude は include より先に評価されるため、絞り込み対象の label を基底軸に置く。
-        label: [linux-x64, windows-x64, windows-arm64]
         include:
           - os: ubuntu-22.04
             label: linux-x64
@@ -68,11 +62,6 @@ jobs:
             label: windows-arm64
             rust_target: aarch64-pc-windows-msvc
             tauri_args: "--config src-tauri/tauri.release.conf.json --target aarch64-pc-windows-msvc"
-        # workflow_dispatch の only 指定時は対象外のアーキを除外する(未指定/all は全アーキ)。
-        exclude:
-          - label: ${{ (inputs.only != '' && inputs.only != 'all' && inputs.only != 'linux-x64') && 'linux-x64' || 'none' }}
-          - label: ${{ (inputs.only != '' && inputs.only != 'all' && inputs.only != 'windows-x64') && 'windows-x64' || 'none' }}
-          - label: ${{ (inputs.only != '' && inputs.only != 'all' && inputs.only != 'windows-arm64') && 'windows-arm64' || 'none' }}
     runs-on: ${{ matrix.os }}
     steps:
       # workflow_call 経由(release-please)はタグを明示 checkout。タグ push 経由は github.ref がタグ。
