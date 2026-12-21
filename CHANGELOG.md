@@ -5,6 +5,20 @@
 v0.6.4 以降は [release-please](https://github.com/googleapis/release-please) が
 Conventional Commits から自動生成します（#400）。以下は導入前の主な履歴の要約です。
 
+## [1.15.0](https://github.com/Takenori-Kusaka/QuickScribe/compare/v1.14.1...v1.15.0) (2026-12-21)
+
+
+### ✨ 新機能 / Features
+
+* **stt:** curate STT options to local and Gemini Transcribe (ADR-0037) ([#801](https://github.com/Takenori-Kusaka/QuickScribe/issues/801)) ([6252d85](https://github.com/Takenori-Kusaka/QuickScribe/commit/6252d85a4cbb766cd6013eae4396436d0367b137))
+* **stt:** Gemini Transcribe 1 — evaluation and cloud STT provider (ADR-0036) ([#798](https://github.com/Takenori-Kusaka/QuickScribe/issues/798)) ([777cbe6](https://github.com/Takenori-Kusaka/QuickScribe/commit/777cbe62d5c7c0354c9c288a41bab70f09451367))
+
+
+### 🐛 修正 / Bug Fixes
+
+* **ci:** run workflows on Node 22 to satisfy jsdom 30 / undici 8 engines ([#782](https://github.com/Takenori-Kusaka/QuickScribe/issues/782)) ([c3863f8](https://github.com/Takenori-Kusaka/QuickScribe/commit/c3863f8f2e537a74c41d8686c8d7d1273da95da1))
+* **stt:** stop dropping ~30% of spontaneous speech at chunk boundaries ([#799](https://github.com/Takenori-Kusaka/QuickScribe/issues/799)) ([#800](https://github.com/Takenori-Kusaka/QuickScribe/issues/800)) ([48552f1](https://github.com/Takenori-Kusaka/QuickScribe/commit/48552f156eb8e5f0b8836405e0384ab8c9044b2a))
+
 ## [1.14.1](https://github.com/Takenori-Kusaka/QuickScribe/compare/v1.14.0...v1.14.1) (2026-10-10)
 
 
