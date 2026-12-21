@@ -71,7 +71,7 @@ QuickScribe is **designed with privacy at its core**.
 
 - Recording, local transcription (whisper.cpp / kotoba-whisper), and pre-refinement processing all happen on your device. **Audio is never sent anywhere by default.**
 - **No analytics, tracking, or telemetry.**
-- Cloud transcription (Groq / OpenAI / Deepgram / Azure) and AI refinement (Gemini / Anthropic / OpenAI / Ollama / AWS) send the relevant data to your chosen provider **only when you explicitly opt in**.
+- Cloud transcription (Google Gemini Transcribe) and AI refinement (Gemini / Anthropic / OpenAI / Ollama / AWS) send the relevant data to your chosen provider **only when you explicitly opt in**.
 - API keys are stored in your **OS secure storage** (Credential Manager / Keychain / Secret Service).
 
 See the full **[Privacy Policy](https://takenori-kusaka.github.io/QuickScribe/privacy)** for details.

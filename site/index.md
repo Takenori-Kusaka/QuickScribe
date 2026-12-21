@@ -32,7 +32,7 @@ features:
     details: エントリにタグを付け、ジャーナルを検索・絞り込み。AIが複数エントリを横断して、繰り返すテーマや次の一歩を発見します。
   - icon: 🧩
     title: あなたの選択肢で
-    details: 文字起こしはローカル whisper / kotoba-whisper / クラウド（Groq・OpenAI・Deepgram・Azure）。整形LLMも各社をBYO鍵で。鍵はOSのセキュアストレージに保管。
+    details: 文字起こしはローカル whisper / クラウド（Google Gemini Transcribe）。整形LLMも各社をBYO鍵で。鍵はOSのセキュアストレージに保管。
 ---
 
 ## QuickScribe とは

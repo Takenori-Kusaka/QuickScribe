@@ -48,7 +48,7 @@
 詳細は [サイトのプライバシーポリシー](https://takenori-kusaka.github.io/QuickScribe/privacy)。要点:
 
 - **既定でローカル完結**: 録音・ローカル文字起こし（whisper.cpp/kotoba-whisper）・整形前処理は端末内。**音声は既定で外部送信されない**。
-- **クラウド連携はオプトインのみ**: クラウドSTT（Groq/OpenAI/Deepgram/Azure）・整形LLM（Gemini/Anthropic/OpenAI/Ollama/AWS）はユーザーが明示選択し鍵を入力した場合に限り対象データを送信。
+- **クラウド連携はオプトインのみ**: クラウドSTT（Gemini Transcribe）・整形LLM（Gemini/Anthropic/OpenAI/Ollama/AWS）はユーザーが明示選択し鍵を入力した場合に限り対象データを送信。
 - **テレメトリ・解析なし**: 利用状況の収集・送信を行わない（コードと一致）。
 - 自動更新の通信に個人識別情報を含めない。
 

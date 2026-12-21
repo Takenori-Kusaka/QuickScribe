@@ -51,3 +51,13 @@ Scenario: Groqで文字起こし (R2,R4)
 - **R11（ubiquitous・透明性）**: While Gemini is selected, the settings UI shall warn that the free tier may use submitted audio for product improvement and human review.
 
 テスト（stt.rs）: `base64_matches_rfc4648_vectors` / `gemini_request_is_verbatim_with_bcp47_language` / `gemini_request_auto_language_and_timestamps` / `gemini_response_joins_parts_with_newline` / `gemini_response_timestamps_split_by_sentence` / `gemini_engine_http_paths`（モック）/ `gemini_engine_live`（手動・実キー, 2026-12-19 疎通確認済み）。
+
+## 選択肢の精選（ADR-0037）
+- **R12（ubiquitous）**: The STT provider options shall be exactly local and Gemini（Groq/OpenAI/Deepgram/Azure は撤去）。
+- **R13（unwanted・移行）**: If the saved STT provider is a removed one, then the system shall switch it to local, persist local, and show a one-time dismissible notice naming the removed provider.
+- **R14（unwanted・後方互換）**: If the backend receives a removed provider name, then it shall transcribe locally（端末外へ送信しない）。
+- **R15（event・鍵の掃除）**: When the app first loads secrets after this change, the system shall delete keyring entries `sttKey:{groq,openai,deepgram,azure}` once.
+- **R16（ubiquitous・透明性）**: The transcription settings shall show, for each option, estimates of: leaves device / external service / Japanese error rate (own measurement) / cost per audio hour / GPU.
+- **R17（state）**: While the UI language is Japanese, the local model list shall show only large-v3-turbo（他言語は ADR-0022 のカタログのまま）。
+
+テスト: `stt-options.test.ts`（R12/R13/R16/R17）・`settings-persist.test.ts`（撤去名→local）・`App.svelte.test.ts`（通知・閉じる・鍵削除1回・比較表・turbo のみ）・`stt.rs`（撤去名→Local、`is_cloud_provider` false）・`lib.rs` 貫通テストは Gemini モックへ移行。

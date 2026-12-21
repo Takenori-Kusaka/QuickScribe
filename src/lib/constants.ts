@@ -87,23 +87,18 @@ export const KEY_PLACEHOLDER_KEYS: Record<Provider, string> = Object.fromEntries
 ) as Record<Provider, string>;
 
 // ===== 文字起こし(STT)プロバイダ =====
-export type SttProvider = "local" | "groq" | "openai" | "deepgram" | "azure" | "gemini";
+// ADR-0037: 5 軸（端末外送信/外部サービス/精度/音声1時間あたり費用/GPU）で上位互換のある選択肢を撤去し、
+// ローカル whisper と Gemini Transcribe の 2 択に精選した。撤去済み名は lib/stt-options で移行する。
+export type SttProvider = "local" | "gemini";
 
 /** STTプロバイダの表示順(SSOT)。ラベルは catalog.stt.* で解決する。 */
-export const STT_PROVIDERS: SttProvider[] = [
-  "local",
-  "gemini",
-  "groq",
-  "openai",
-  "deepgram",
-  "azure",
-];
+export const STT_PROVIDERS: SttProvider[] = ["local", "gemini"];
 
 export const STT_LABEL_KEYS: Record<SttProvider, string> = Object.fromEntries(
   STT_PROVIDERS.map((p) => [p, `catalog.stt.${p}`]),
 ) as Record<SttProvider, string>;
 
-export const STT_CLOUD: SttProvider[] = ["gemini", "groq", "openai", "deepgram", "azure"];
+export const STT_CLOUD: SttProvider[] = ["gemini"];
 
 export const STT_KEY_PLACEHOLDER_KEYS: Record<string, string> = Object.fromEntries(
   STT_CLOUD.map((p) => [p, `catalog.stt_key_ph.${p}`]),

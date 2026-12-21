@@ -20,6 +20,12 @@
   import { parseRecordSource } from "./lib/record-source";
   import { validateRefineConfig, type RefineConfigError } from "./lib/provider-config";
   import { readSettings, writeSettings, type AppSettings } from "./lib/settings-persist";
+  import {
+    REMOVED_STT_PROVIDERS,
+    STT_AXES,
+    removedSttProvider,
+    visibleWhisperModels,
+  } from "./lib/stt-options";
   import { maybeNudge, requestNudgePermission } from "./lib/nudge";
   import { buildRefineArgs } from "./lib/refine-args";
   import { isModelCacheFresh } from "./lib/model-cache";
@@ -267,7 +273,8 @@
   // STTプロバイダ定義は src/lib/constants.ts に集約(SSOT / #401 Phase0)。
   let sttProvider = $state<SttProvider>("local");
   let sttModel = $state<string>(""); // クラウドのモデルID（空=プロバイダ既定）
-  let sttAzureResource = $state<string>(""); // Azureのリソース名（azure時のみ）
+  // ADR-0037: 撤去済みプロバイダ(groq/openai/deepgram/azure)を保存していた場合に一度だけ出す通知。
+  let sttRemovedNotice = $state<string | null>(null);
   // ローカル whisper のモデル選択（S2.2）。クラウドの sttModel とは分離。永続化する。
   // 選択可能なモデル一覧(whisperModels)は device.loadWhisperModels() で列挙する。
   let whisperModel = $state<string>(""); // 空=既定 base
@@ -275,18 +282,21 @@
   // 一覧が読み込まれた後、保存済みidがカタログに無ければ base(常に存在する頑健な既定)へ戻す。
   // バックエンドは model_for で未知id→base に安全マップ済み＝機能は元々問題ないが、選択ドロップ
   // ダウンに該当optionが無い(selectedIndex=-1)表示を一覧と一致させる。base は条件が偽=再代入せず収束。
+  // ADR-0037: 日本語では turbo のみ表示（他言語は ADR-0022 のカタログのまま）。
+  let sttLang = $derived(($locale ?? "ja").split("-")[0] || "ja");
+  let shownWhisperModels = $derived(visibleWhisperModels(device.whisperModels ?? [], sttLang));
   $effect(() => {
-    const ids = (device.whisperModels ?? []).map((m) => m.id);
+    const ids = shownWhisperModels.map((m) => m.id);
     if (whisperModel && ids.length > 0 && !ids.includes(whisperModel)) {
-      whisperModel = ids.includes("base") ? "base" : ids[0];
+      whisperModel = ids.includes("large-v3-turbo")
+        ? "large-v3-turbo"
+        : ids.includes("base")
+          ? "base"
+          : ids[0];
     }
   });
   // クラウドSTTのAPIキー（プロバイダごと）。keyringに "sttKey:<provider>" で保管。
   let sttKeys = $state<Record<string, string>>({
-    groq: "",
-    openai: "",
-    deepgram: "",
-    azure: "",
     gemini: "",
   });
   // STT設定をバックエンドへ反映。ローカルは whisperModel、クラウドは sttModel を model として渡す。
@@ -297,7 +307,6 @@
         provider: sttProvider,
         model: isCloud ? sttModel : whisperModel,
         apiKey: isCloud ? (sttKeys[sttProvider] ?? "") : "",
-        azureResource: sttProvider === "azure" ? sttAzureResource.trim() : "",
         // GPU実行(ADR-0028)。環境がGPU不可(CPUビルド/Vulkanデバイス無し)ならバックエンド側でも無効化される。
         useGpu: sttUseGpu,
         // 話者特定(ADR-0031・既定OFF)。ONの初回にネイティブDLL/モデルをオンデマンドDLし遅延ロードで解決。
@@ -349,6 +358,10 @@
 
   // 設定の読み込み。localStorage 読み書き＋検証は lib/settings-persist.ts に集約(#392)。
   function loadSettings() {
+    // ADR-0037: 撤去済みプロバイダの保存値は readSettings がローカルへ戻す。ここで検出して一度だけ通知し、
+    // 直ちにローカルを保存して次回以降は出さない。
+    sttRemovedNotice = removedSttProvider(localStorage.getItem("sttProvider"));
+    if (sttRemovedNotice) localStorage.setItem("sttProvider", "local");
     const s = readSettings(($locale ?? "ja").split("-")[0] || "ja");
     provider = s.provider;
     resolvedModel = s.resolvedModel;
@@ -370,7 +383,6 @@
     sttDiarize = s.sttDiarize;
     privacy.offlineMode = s.offlineMode;
     sttModel = s.sttModel;
-    sttAzureResource = s.sttAzureResource;
     whisperModel = s.whisperModel;
     customStyleStore.customStyles = s.customStyles;
     awsRegion = s.awsRegion;
@@ -412,7 +424,6 @@
       sttDiarize,
       offlineMode: privacy.offlineMode,
       sttModel,
-      sttAzureResource,
       whisperModel,
       customStyles: customStyleStore.customStyles,
       awsRegion,
@@ -476,6 +487,11 @@
     awsSessionToken = await loadSecretMigrating("awsSessionToken", "awsSessionToken");
     // クラウドSTTのAPIキー（S2.4）。
     for (const p of STT_CLOUD) sttKeys[p] = await getSecret(`sttKey:${p}`);
+    // ADR-0037: 撤去済みプロバイダの鍵は使い道が無いので一度だけ削除する（空文字の保存＝削除）。
+    if (localStorage.getItem("sttRemovedKeysPurged") !== "1") {
+      for (const p of REMOVED_STT_PROVIDERS) await setSecret(`sttKey:${p}`, "");
+      localStorage.setItem("sttRemovedKeysPurged", "1");
+    }
     // 鍵を読み込んだらSTT設定をバックエンドへ反映（クラウド選択時に有効化）。
     void syncSttSettings();
   }
@@ -1233,6 +1249,17 @@
       </div>
     {/if}
 
+    {#if sttRemovedNotice}
+      <div class="update-banner" role="status">
+        <span
+          >{$_("settings.stt_provider_removed", { values: { provider: sttRemovedNotice } })}</span
+        >
+        <button class="btn-restart" onclick={() => (sttRemovedNotice = null)}
+          >{$_("header.close")}</button
+        >
+      </div>
+    {/if}
+
     <!-- オンボーディングは操作ボタンより上部に置き、初回に最初に認識させる(#510)。 -->
     {#if showOnboarding && !recording && !busy && !transcribing && !status && !transcript && !refined}
       <section class="onboarding-card" aria-labelledby="onboarding-title">
@@ -1943,6 +1970,40 @@
               {/each}
             </select>
           </div>
+          <!-- ADR-0037: 選択肢の 5 軸の目安（端末外送信/外部サービス/日本語精度/音声1時間の費用/GPU）。 -->
+          <table class="stt-axes" aria-label={$_("settings.stt_axes.caption")}>
+            <thead>
+              <tr>
+                <th></th>
+                <th>{$_("settings.stt_axes.off_device")}</th>
+                <th>{$_("settings.stt_axes.external")}</th>
+                <th>{$_("settings.stt_axes.accuracy")}</th>
+                <th>{$_("settings.stt_axes.cost")}</th>
+                <th>{$_("settings.stt_axes.gpu")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each STT_PROVIDERS as p (p)}
+                <tr class:selected={p === sttProvider} data-stt={p}>
+                  <th>{$_(`settings.stt_axes.name_${p}`)}</th>
+                  <td
+                    >{$_(
+                      STT_AXES[p].offDevice ? "settings.stt_axes.yes" : "settings.stt_axes.no",
+                    )}</td
+                  >
+                  <td
+                    >{$_(
+                      STT_AXES[p].external ? "settings.stt_axes.yes" : "settings.stt_axes.no",
+                    )}</td
+                  >
+                  <td>{STT_AXES[p].cerJa.toFixed(1)}%</td>
+                  <td>{$_(STT_AXES[p].costKey)}</td>
+                  <td>{$_(STT_AXES[p].gpuKey)}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+          <p class="tip">{$_("settings.stt_axes.note")}</p>
           <!-- GPU実行(ADR-0028): Vulkan変種ビルドで表示。既定ON=起動時にGPUデバイスを検出し
                使えれば速度最適なGPUを自動選択。デバイス/ドライバ未検出ならCPU実行である旨を示す。
                ユーザーが明示的に無効化できるよう操作可能にし、未検出環境での表示矛盾も解消する。 -->
@@ -1969,26 +2030,14 @@
                 placeholder={$_(STT_KEY_PLACEHOLDER_KEYS[sttProvider])}
               />
             </label>
-            {#if sttProvider === "azure"}
-              <label>
-                {$_("settings.azure_resource")}
-                <input
-                  type="text"
-                  bind:value={sttAzureResource}
-                  placeholder={$_("settings.azure_resource_ph")}
-                />
-              </label>
-            {/if}
-            {#if sttProvider !== "azure"}
-              <label>
-                {$_("settings.stt_model_optional")}
-                <input
-                  type="text"
-                  bind:value={sttModel}
-                  placeholder={$_(STT_MODEL_PLACEHOLDER_KEYS[sttProvider])}
-                />
-              </label>
-            {/if}
+            <label>
+              {$_("settings.stt_model_optional")}
+              <input
+                type="text"
+                bind:value={sttModel}
+                placeholder={$_(STT_MODEL_PLACEHOLDER_KEYS[sttProvider])}
+              />
+            </label>
             <p class="tip warn">
               {$_("settings.tip_stt_warn_1")}<strong
                 >{$_("settings.tip_stt_warn_strong", {
@@ -2004,7 +2053,7 @@
             <label>
               {$_("settings.stt_model")}
               <select bind:value={whisperModel}>
-                {#each device.whisperModels as m}
+                {#each shownWhisperModels as m (m.id)}
                   <option value={m.id}
                     >{whisperModelLabel(m)}
                     ｜ {$_("settings.model_speed_label")}: {modelSpeedLabel(m.speed)}</option
@@ -3032,6 +3081,26 @@
     padding: 0.6rem 0.9rem;
     font-size: 0.82rem;
     margin-bottom: 1rem;
+  }
+  /* ADR-0037: STT 選択肢の 5 軸（目安）。2 行だけの小さな比較表に留める。 */
+  .stt-axes {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.75rem;
+    margin: 0.4rem 0 0.2rem;
+  }
+  .stt-axes th,
+  .stt-axes td {
+    border-bottom: 1px solid var(--color-accent-border);
+    padding: 0.25rem 0.35rem;
+    text-align: left;
+    font-weight: normal;
+  }
+  .stt-axes thead th {
+    color: var(--color-muted, inherit);
+  }
+  .stt-axes tr.selected {
+    background: var(--color-accent-bg);
   }
   .update-banner.ready {
     background: var(--color-success-bg);

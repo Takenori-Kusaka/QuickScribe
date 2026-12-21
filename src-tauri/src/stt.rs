@@ -524,116 +524,6 @@ pub trait TranscriptionEngine {
     ) -> Result<String, String>;
 }
 
-/// 16kHz mono f32 を WAV(PCM16) バイト列へエンコードする（クラウドSTT送信用 / S2.4）。
-/// 全クラウドプロバイダが受け付ける最小形式。16k mono16bit ≈ 1.9MB/分。
-pub fn encode_wav_16k_mono(samples: &[f32]) -> Result<Vec<u8>, String> {
-    use std::io::Cursor;
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: WHISPER_SR,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut cursor = Cursor::new(Vec::<u8>::new());
-    {
-        let mut writer =
-            hound::WavWriter::new(&mut cursor, spec).map_err(|e| crate::errcode::ec(crate::errcode::E_WAV_BUILD, e))?;
-        for &s in samples {
-            let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-            writer
-                .write_sample(v)
-                .map_err(|e| crate::errcode::ec(crate::errcode::E_WAV_WRITE, e))?;
-        }
-        writer.finalize().map_err(|e| crate::errcode::ec(crate::errcode::E_WAV_FINALIZE, e))?;
-    }
-    Ok(cursor.into_inner())
-}
-
-/// multipart/form-data 本文を組み立てる（ureqに組込multipartが無いため最小実装 / S2.4）。
-/// fields=テキスト項目、末尾にファイル項目を1つ付す。戻り値=(Content-Type, body)。
-fn build_multipart(
-    fields: &[(&str, &str)],
-    file_field: &str,
-    filename: &str,
-    file_ct: &str,
-    file_bytes: &[u8],
-) -> (String, Vec<u8>) {
-    let boundary = "----QuickScribeFormBoundary8x2Lq9Zk1Wp0Vn";
-    let mut body = Vec::new();
-    for (k, v) in fields {
-        body.extend_from_slice(
-            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
-                .as_bytes(),
-        );
-    }
-    body.extend_from_slice(
-        format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; filename=\"{filename}\"\r\nContent-Type: {file_ct}\r\n\r\n"
-        )
-        .as_bytes(),
-    );
-    body.extend_from_slice(file_bytes);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    (format!("multipart/form-data; boundary={boundary}"), body)
-}
-
-/// OpenAI互換の文字起こしAPI（Groq / OpenAI / ADR-0016 Phase A）。
-/// `POST {base_url}/audio/transcriptions`・Bearer認証・multipart(file+model)・本文は `.text`。
-/// クラウドは逐次セグメント通知を持たないため進捗は段階的、本文は一括（timestamps は未対応）。
-pub struct OpenAiCompatibleSttEngine {
-    /// 例: https://api.groq.com/openai/v1 / https://api.openai.com/v1
-    pub base_url: String,
-    pub model: String,
-    pub api_key: String,
-}
-
-impl TranscriptionEngine for OpenAiCompatibleSttEngine {
-    fn transcribe(
-        &self,
-        audio: &[f32],
-        lang: Option<&str>,
-        _timestamps: bool,
-        mut on_progress: Box<dyn FnMut(i32) + Send>,
-        mut on_segment: Box<dyn FnMut(String) + Send>,
-    ) -> Result<String, String> {
-        if self.api_key.trim().is_empty() {
-            return Err(crate::errcode::E_CLOUD_STT_NO_KEY.into());
-        }
-        on_progress(5);
-        let wav = encode_wav_16k_mono(audio)?;
-        let url = format!("{}/audio/transcriptions", self.base_url.trim_end_matches('/'));
-        let mut fields: Vec<(&str, &str)> = vec![("model", self.model.as_str())];
-        if let Some(l) = lang {
-            fields.push(("language", l));
-        }
-        fields.push(("response_format", "json"));
-        let (content_type, body) = build_multipart(&fields, "file", "audio.wav", "audio/wav", &wav);
-        on_progress(30);
-        let agent = crate::proxy::build_agent_for_url(&url);
-        let json = read_json_response(
-            agent
-                .post(&url)
-                .config()
-                .http_status_as_error(false)
-                .build()
-                .header("Authorization", &format!("Bearer {}", self.api_key))
-                .header("Content-Type", &content_type)
-                .send(&body[..]),
-        )?;
-        let text = json
-            .get("text")
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        on_progress(100);
-        if !text.is_empty() {
-            on_segment(text.clone());
-        }
-        Ok(text)
-    }
-}
-
 /// ureq3のPOST応答をJSONにし、非2xxは状態と短い詳細でErrにする共通処理。
 /// ureq3 は既定で非2xxを Err(StatusCode) にして本文を捨てるため、呼び出し側は
 /// `.config().http_status_as_error(false).build()` で 4xx/5xx も Ok として渡すこと。
@@ -655,126 +545,6 @@ fn read_json_response(
     r.body_mut()
         .read_json()
         .map_err(|e| crate::errcode::ec(crate::errcode::E_CLOUD_STT_PARSE, e))
-}
-
-/// Deepgram 文字起こし（pre-recorded / ADR-0016 Phase B）。
-/// `POST api.deepgram.com/v1/listen?model=..&language=ja`・`Token`認証・生WAV本文。
-/// 既定でモデル学習に使われないが、防御的に `mip_opt_out=true` を付す。
-/// 本文は `results.channels[0].alternatives[0].transcript`。
-pub struct DeepgramSttEngine {
-    pub model: String,
-    pub api_key: String,
-}
-
-impl TranscriptionEngine for DeepgramSttEngine {
-    fn transcribe(
-        &self,
-        audio: &[f32],
-        lang: Option<&str>,
-        _timestamps: bool,
-        mut on_progress: Box<dyn FnMut(i32) + Send>,
-        mut on_segment: Box<dyn FnMut(String) + Send>,
-    ) -> Result<String, String> {
-        if self.api_key.trim().is_empty() {
-            return Err(crate::errcode::E_CLOUD_STT_NO_KEY.into());
-        }
-        on_progress(5);
-        let wav = encode_wav_16k_mono(audio)?;
-        let lang = lang.unwrap_or("ja");
-        let url = format!(
-            "{}/v1/listen?model={}&language={}&smart_format=true&mip_opt_out=true",
-            crate::api_base("https://api.deepgram.com", "QS_TEST_DEEPGRAM_BASE"),
-            self.model,
-            lang
-        );
-        on_progress(30);
-        let agent = crate::proxy::build_agent_for_url(&url);
-        let json = read_json_response(
-            agent
-                .post(&url)
-                .config()
-                .http_status_as_error(false)
-                .build()
-                .header("Authorization", &format!("Token {}", self.api_key))
-                .header("Content-Type", "audio/wav")
-                .send(&wav[..]),
-        )?;
-        let text = json
-            .pointer("/results/channels/0/alternatives/0/transcript")
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        on_progress(100);
-        if !text.is_empty() {
-            on_segment(text.clone());
-        }
-        Ok(text)
-    }
-}
-
-/// Azure AI Speech Fast Transcription（同期 / ADR-0016 Phase B）。
-/// `POST {resource}.cognitiveservices.azure.com/speechtotext/transcriptions:transcribe`・
-/// `Ocp-Apim-Subscription-Key`認証・multipart(audio＋definition JSON)。本文は `combinedPhrases[0].text`。
-pub struct AzureSttEngine {
-    /// リソース名（例: myres → host myres.cognitiveservices.azure.com）。
-    pub resource: String,
-    pub api_key: String,
-    /// BCP-47 ロケール（例: ja-JP）。
-    pub locale: String,
-}
-
-impl TranscriptionEngine for AzureSttEngine {
-    fn transcribe(
-        &self,
-        audio: &[f32],
-        _lang: Option<&str>,
-        _timestamps: bool,
-        mut on_progress: Box<dyn FnMut(i32) + Send>,
-        mut on_segment: Box<dyn FnMut(String) + Send>,
-    ) -> Result<String, String> {
-        if self.api_key.trim().is_empty() {
-            return Err(crate::errcode::E_CLOUD_STT_NO_KEY.into());
-        }
-        if self.resource.trim().is_empty() {
-            return Err(crate::errcode::E_AZURE_NO_RESOURCE.into());
-        }
-        on_progress(5);
-        let wav = encode_wav_16k_mono(audio)?;
-        let url = format!(
-            "{}/speechtotext/transcriptions:transcribe?api-version=2025-10-15",
-            crate::api_base(
-                &format!("https://{}.cognitiveservices.azure.com", self.resource.trim()),
-                "QS_TEST_AZURE_BASE"
-            )
-        );
-        let definition = format!("{{\"locales\":[\"{}\"]}}", self.locale);
-        let (content_type, body) =
-            build_multipart(&[("definition", &definition)], "audio", "audio.wav", "audio/wav", &wav);
-        on_progress(30);
-        let agent = crate::proxy::build_agent_for_url(&url);
-        let json = read_json_response(
-            agent
-                .post(&url)
-                .config()
-                .http_status_as_error(false)
-                .build()
-                .header("Ocp-Apim-Subscription-Key", self.api_key.trim())
-                .header("Content-Type", &content_type)
-                .send(&body[..]),
-        )?;
-        let text = json
-            .pointer("/combinedPhrases/0/text")
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        on_progress(100);
-        if !text.is_empty() {
-            on_segment(text.clone());
-        }
-        Ok(text)
-    }
 }
 
 /// Gemini Transcribe（`gemini-transcribe-1` / ADR-0036 = ADR-0016 Phase C）。
@@ -980,14 +750,12 @@ impl TranscriptionEngine for LocalWhisperEngine {
 
 /// STT解決の設定（S2.3/S2.4）。provider と鍵/モデル、ローカル用モデルパスを束ねる。
 pub struct SttConfig {
-    /// "local"(既定) / "groq" / "openai" / "deepgram" / "azure" / "gemini"。
+    /// "local"(既定) / "gemini"（ADR-0037: 精選後の選択肢）。撤去済みの名前はローカルへフォールバック。
     pub provider: String,
     /// クラウドのモデルID（空ならプロバイダ既定）。
     pub model: String,
     /// クラウドのAPIキー（ローカルでは未使用）。
     pub api_key: String,
-    /// Azure のリソース名（azure のときのみ使用）。
-    pub azure_resource: String,
     /// ローカル whisper のモデルファイルパス。
     pub model_path: std::path::PathBuf,
     /// ローカル whisper をGPUで実行するか（ADR-0027。クラウド/CPUビルドでは未使用）。
@@ -1002,10 +770,6 @@ pub struct SttConfig {
 pub enum SttProvider {
     /// ローカル whisper（既定・フォールバック先）。
     Local,
-    Groq,
-    OpenAi,
-    Deepgram,
-    Azure,
     /// Gemini Transcribe（ADR-0036）。
     Gemini,
 }
@@ -1014,10 +778,8 @@ impl SttProvider {
     /// フロントから渡る文字列を解釈する。空/未知/"local"/"whisper" は Local（プライバシー既定）。
     pub fn parse(provider: &str) -> Self {
         match provider.trim().to_ascii_lowercase().as_str() {
-            "groq" => Self::Groq,
-            "openai" => Self::OpenAi,
-            "deepgram" => Self::Deepgram,
-            "azure" => Self::Azure,
+            // ADR-0037: groq/openai/deepgram/azure は撤去（上位互換あり）。保存値が残っていても
+            // ローカルへフォールバックする（端末外送信をしない安全側）。
             "gemini" => Self::Gemini,
             _ => Self::Local,
         }
@@ -1028,15 +790,11 @@ impl SttProvider {
         !matches!(self, Self::Local)
     }
 
-    /// クラウドの既定モデルID（未指定時のフォールバック）。Azure はロケール指定・Local はローカル
-    /// モデルパスを使い、いずれもモデルIDを使わないため空。
+    /// クラウドの既定モデルID（未指定時のフォールバック）。Local はローカルモデルパスを使うため空。
     pub fn default_model(self) -> &'static str {
         match self {
-            Self::Groq => "whisper-large-v3-turbo",
-            Self::OpenAi => "gpt-4o-transcribe",
-            Self::Deepgram => "nova-3",
             Self::Gemini => "gemini-transcribe-1",
-            Self::Azure | Self::Local => "",
+            Self::Local => "",
         }
     }
 
@@ -1051,28 +809,9 @@ impl SttProvider {
             }
         };
         match self {
-            Self::Groq => Box::new(OpenAiCompatibleSttEngine {
-                base_url: "https://api.groq.com/openai/v1".into(),
-                model: model(self.default_model()),
-                api_key: cfg.api_key,
-            }),
-            Self::OpenAi => Box::new(OpenAiCompatibleSttEngine {
-                base_url: "https://api.openai.com/v1".into(),
-                model: model(self.default_model()),
-                api_key: cfg.api_key,
-            }),
-            Self::Deepgram => Box::new(DeepgramSttEngine {
-                model: model(self.default_model()),
-                api_key: cfg.api_key,
-            }),
             Self::Gemini => Box::new(GeminiSttEngine {
                 model: model(self.default_model()),
                 api_key: cfg.api_key,
-            }),
-            Self::Azure => Box::new(AzureSttEngine {
-                resource: cfg.azure_resource,
-                api_key: cfg.api_key,
-                locale: "ja-JP".into(),
             }),
             Self::Local => Box::new(LocalWhisperEngine {
                 model_path: cfg.model_path,
@@ -1362,7 +1101,6 @@ mod tests {
             provider: provider.into(),
             model: String::new(),
             api_key: "k".into(),
-            azure_resource: "res".into(),
             model_path: std::path::PathBuf::from("dummy.bin"),
             use_gpu: false,
             speaker_turns: Vec::new(),
@@ -1372,30 +1110,30 @@ mod tests {
     #[test]
     fn engine_for_is_total_and_returns_engine() {
         // どのプロバイダ名でもパニックせずエンジンを返す。
-        for p in ["", "local", "whisper", "groq", "openai", "deepgram", "azure", "unknown"] {
+        for p in ["", "local", "whisper", "gemini", "groq", "openai", "deepgram", "azure", "unknown"] {
             let _engine: Box<dyn TranscriptionEngine> = engine_for(cfg(p));
         }
     }
 
     #[test]
     fn is_cloud_provider_classifies() {
-        assert!(is_cloud_provider("groq"));
-        assert!(is_cloud_provider("openai"));
-        assert!(is_cloud_provider("OpenAI"));
-        assert!(is_cloud_provider("deepgram"));
-        assert!(is_cloud_provider("azure"));
         assert!(is_cloud_provider("gemini"));
         assert!(is_cloud_provider("Gemini"));
         assert!(!is_cloud_provider("local"));
         assert!(!is_cloud_provider(""));
+        // ADR-0037: 撤去済みクラウドはローカル扱い（端末外送信しない）。
+        for p in ["groq", "openai", "deepgram", "azure"] {
+            assert!(!is_cloud_provider(p), "{p}");
+        }
     }
 
     #[test]
     fn stt_provider_parses_aliases_and_defaults_local() {
-        assert_eq!(SttProvider::parse("groq"), SttProvider::Groq);
-        assert_eq!(SttProvider::parse("OpenAI"), SttProvider::OpenAi);
-        assert_eq!(SttProvider::parse("deepgram"), SttProvider::Deepgram);
-        assert_eq!(SttProvider::parse("azure"), SttProvider::Azure);
+        assert_eq!(SttProvider::parse("Gemini"), SttProvider::Gemini);
+        // ADR-0037: 撤去済みプロバイダ名は保存値が残っていてもローカルへ。
+        for p in ["groq", "OpenAI", "deepgram", "azure"] {
+            assert_eq!(SttProvider::parse(p), SttProvider::Local, "{p}");
+        }
         // 空/未知/local/whisper はローカル（プライバシー既定）へフォールバック。
         assert_eq!(SttProvider::parse(""), SttProvider::Local);
         assert_eq!(SttProvider::parse("local"), SttProvider::Local);
@@ -1406,32 +1144,13 @@ mod tests {
     #[test]
     fn stt_provider_is_cloud_true_except_local() {
         assert!(!SttProvider::Local.is_cloud());
-        for p in [
-            SttProvider::Groq,
-            SttProvider::OpenAi,
-            SttProvider::Deepgram,
-            SttProvider::Azure,
-        ] {
-            assert!(p.is_cloud());
-        }
+        assert!(SttProvider::Gemini.is_cloud());
     }
 
     #[test]
     fn stt_provider_default_models() {
-        assert_eq!(SttProvider::Groq.default_model(), "whisper-large-v3-turbo");
-        assert_eq!(SttProvider::OpenAi.default_model(), "gpt-4o-transcribe");
-        assert_eq!(SttProvider::Deepgram.default_model(), "nova-3");
-        assert_eq!(SttProvider::Azure.default_model(), "");
+        assert_eq!(SttProvider::Gemini.default_model(), "gemini-transcribe-1");
         assert_eq!(SttProvider::Local.default_model(), "");
-    }
-
-    #[test]
-    fn wav_encode_has_riff_header_and_grows_with_samples() {
-        // WAVは "RIFF"/"WAVE" ヘッダを持ち、44byteヘッダ＋PCM16(2byte/sample)。
-        let wav = encode_wav_16k_mono(&[0.0, 0.5, -0.5, 1.0]).unwrap();
-        assert_eq!(&wav[0..4], b"RIFF");
-        assert_eq!(&wav[8..12], b"WAVE");
-        assert_eq!(wav.len(), 44 + 4 * 2, "44byteヘッダ＋4サンプル×2byte");
     }
 
     #[test]
@@ -1481,110 +1200,6 @@ mod tests {
         let progress = progress.lock().unwrap().clone();
         let segments = segments.lock().unwrap().clone();
         (r, progress, segments)
-    }
-
-    #[test]
-    fn openai_compatible_engine_http_paths() {
-        // 鍵なしは即エラー。
-        let engine = OpenAiCompatibleSttEngine {
-            base_url: "http://127.0.0.1:9".into(),
-            model: "m".into(),
-            api_key: " ".into(),
-        };
-        let (r, _, _) = run_engine(&engine, &[0.0; 160]);
-        assert_eq!(r.unwrap_err(), crate::errcode::E_CLOUD_STT_NO_KEY);
-        // 成功: multipart POST → {text} 抽出。進捗は 5→30→100、本文はセグメント通知。
-        let (base, seen) = serve(vec![Route::json(
-            "/audio/transcriptions",
-            200,
-            r#"{"text":" こんにちは "}"#,
-        )]);
-        let engine = OpenAiCompatibleSttEngine {
-            base_url: base.clone(),
-            model: "whisper-x".into(),
-            api_key: "gk".into(),
-        };
-        let (r, progress, segments) = run_engine(&engine, &[0.1; 160]);
-        assert_eq!(r.unwrap(), "こんにちは");
-        assert_eq!(progress, vec![5, 30, 100]);
-        assert_eq!(segments, vec!["こんにちは".to_string()]);
-        let req = seen.lock().unwrap()[0].clone();
-        assert!(req.to_ascii_lowercase().contains("authorization: bearer gk"), "{req}");
-        assert!(req.contains("name=\"model\"") && req.contains("whisper-x"), "モデルをmultipartで送る");
-        assert!(req.contains("name=\"language\"") && req.contains("ja"), "言語を送る");
-        // 非2xxは E_CLOUD_STT_STATUS（本文の先頭を詳細に含む）。
-        let (base2, _) = serve(vec![Route::json("/audio/transcriptions", 401, r#"{"error":"bad key"}"#)]);
-        let engine = OpenAiCompatibleSttEngine {
-            base_url: base2,
-            model: "m".into(),
-            api_key: "k".into(),
-        };
-        let (r, _, _) = run_engine(&engine, &[0.0; 16]);
-        let err = r.unwrap_err();
-        assert!(err.starts_with(crate::errcode::E_CLOUD_STT_STATUS), "{err}");
-        assert!(err.contains("401") && err.contains("bad key"), "{err}");
-        // 200 かつ 非JSONは E_CLOUD_STT_PARSE。
-        let (base3, _) = serve(vec![Route::json("/audio/transcriptions", 200, "not-json")]);
-        let engine = OpenAiCompatibleSttEngine {
-            base_url: base3,
-            model: "m".into(),
-            api_key: "k".into(),
-        };
-        let (r, _, _) = run_engine(&engine, &[0.0; 16]);
-        let err = r.unwrap_err();
-        assert!(err.starts_with(crate::errcode::E_CLOUD_STT_PARSE), "{err}");
-        // 接続不能は E_CLOUD_STT_HTTP。
-        let engine = OpenAiCompatibleSttEngine {
-            base_url: "http://127.0.0.1:9".into(),
-            model: "m".into(),
-            api_key: "k".into(),
-        };
-        let (r, _, _) = run_engine(&engine, &[0.0; 16]);
-        let err = r.unwrap_err();
-        assert!(err.starts_with(crate::errcode::E_CLOUD_STT_HTTP), "{err}");
-    }
-
-    #[test]
-    fn deepgram_engine_http_paths() {
-        let engine = DeepgramSttEngine {
-            model: "nova-3".into(),
-            api_key: "".into(),
-        };
-        let (r, _, _) = run_engine(&engine, &[0.0; 16]);
-        assert_eq!(r.unwrap_err(), crate::errcode::E_CLOUD_STT_NO_KEY);
-        // 成功: Token 認証・生WAV本文・results からの抽出。
-        let (base, seen) = serve(vec![Route::json(
-            "/v1/listen",
-            200,
-            r#"{"results":{"channels":[{"alternatives":[{"transcript":"深層の本文"}]}]}}"#,
-        )]);
-        {
-            let _g = set_envs(&[("QS_TEST_DEEPGRAM_BASE", &base)]);
-            let engine = DeepgramSttEngine {
-                model: "nova-3".into(),
-                api_key: "dk".into(),
-            };
-            let (r, progress, segments) = run_engine(&engine, &[0.1; 160]);
-            assert_eq!(r.unwrap(), "深層の本文");
-            assert_eq!(progress, vec![5, 30, 100]);
-            assert_eq!(segments, vec!["深層の本文".to_string()]);
-            let req = seen.lock().unwrap()[0].clone();
-            assert!(req.to_ascii_lowercase().contains("authorization: token dk"), "{req}");
-            assert!(req.contains("mip_opt_out=true"), "学習利用オプトアウトを付す: {req}");
-            assert!(req.contains("language=ja"), "{req}");
-        }
-        // transcript 空は空文字を返しセグメント通知しない。
-        let (base2, _) = serve(vec![Route::json("/v1/listen", 200, r#"{"results":{}}"#)]);
-        {
-            let _g = set_envs(&[("QS_TEST_DEEPGRAM_BASE", &base2)]);
-            let engine = DeepgramSttEngine {
-                model: "nova-3".into(),
-                api_key: "dk".into(),
-            };
-            let (r, _, segments) = run_engine(&engine, &[0.0; 16]);
-            assert_eq!(r.unwrap(), "");
-            assert!(segments.is_empty());
-        }
     }
 
     #[test]
@@ -1641,57 +1256,6 @@ mod tests {
             .unwrap();
         eprintln!("{t}");
         assert!(!t.trim().is_empty());
-    }
-
-    #[test]
-    fn azure_engine_http_paths() {
-        let engine = AzureSttEngine {
-            resource: "res".into(),
-            api_key: "".into(),
-            locale: "ja-JP".into(),
-        };
-        let (r, _, _) = run_engine(&engine, &[0.0; 16]);
-        assert_eq!(r.unwrap_err(), crate::errcode::E_CLOUD_STT_NO_KEY);
-        // リソース名なしは安定コード。
-        let engine = AzureSttEngine {
-            resource: " ".into(),
-            api_key: "ak".into(),
-            locale: "ja-JP".into(),
-        };
-        let (r, _, _) = run_engine(&engine, &[0.0; 16]);
-        assert_eq!(r.unwrap_err(), crate::errcode::E_AZURE_NO_RESOURCE);
-        // 成功: Ocp-Apim-Subscription-Key 認証・definition(locale) を multipart で送る。
-        let (base, seen) = serve(vec![Route::json(
-            "transcriptions:transcribe",
-            200,
-            r#"{"combinedPhrases":[{"text":"アジュールの本文"}]}"#,
-        )]);
-        {
-            let _g = set_envs(&[("QS_TEST_AZURE_BASE", &base)]);
-            let engine = AzureSttEngine {
-                resource: "myres".into(),
-                api_key: "ak".into(),
-                locale: "ja-JP".into(),
-            };
-            let (r, progress, segments) = run_engine(&engine, &[0.1; 160]);
-            assert_eq!(r.unwrap(), "アジュールの本文");
-            assert_eq!(progress, vec![5, 30, 100]);
-            assert_eq!(segments, vec!["アジュールの本文".to_string()]);
-            let req = seen.lock().unwrap()[0].clone();
-            assert!(req.to_ascii_lowercase().contains("ocp-apim-subscription-key: ak"), "{req}");
-            assert!(req.contains("ja-JP"), "locale を definition で送る: {req}");
-        }
-    }
-
-    #[test]
-    fn build_multipart_layout() {
-        let (ct, body) = build_multipart(&[("model", "m1")], "file", "audio.wav", "audio/wav", b"AB");
-        assert!(ct.starts_with("multipart/form-data; boundary="));
-        let s = String::from_utf8_lossy(&body);
-        assert!(s.contains("name=\"model\"") && s.contains("m1"));
-        assert!(s.contains("filename=\"audio.wav\"") && s.contains("Content-Type: audio/wav"));
-        assert!(s.contains("AB"));
-        assert!(s.trim_end().ends_with("--"), "終端バウンダリで閉じる");
     }
 
     #[test]

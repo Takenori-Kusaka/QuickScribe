@@ -1,6 +1,6 @@
 # ADR-0016: クラウドSTTプロバイダ（Groq/OpenAI/Deepgram/Azure・段階実装）
 
-- Status: Accepted（Phase A=Groq/OpenAI, Phase B=Deepgram/Azure 実装済み。長尺Opus/分割は後続）
+- Status: Accepted → **一部 Superseded**（2026-12-20, [ADR-0037](0037-stt-option-curation.md): Groq/OpenAI/Deepgram/Azure を撤去しクラウドは [ADR-0036](0036-gemini-transcribe-cloud-stt.md) の Gemini Transcribe のみ。既定ローカル・BYO鍵・明示オプトインの原則は存続）
 - Date: 2026-06-27
 - Deciders: Takenori Kusaka
 - 関連: [ADR-0002 STT決定], [ADR-0005 BYO], [ADR-0006 スコープ規律], [ADR-0011 AWSプロバイダ(同型のBYO/同期HTTP方針)], [S2.3 TranscriptionEngine抽象](../specs/s2-3-transcription-engine/requirements.md)

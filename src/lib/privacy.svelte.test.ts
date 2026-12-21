@@ -38,7 +38,7 @@ describe("createPrivacy", () => {
   it("isFullyLocal: ローカル整形＋ローカルSTTのときだけ true", () => {
     expect(harness("ollama", "local").p.isFullyLocal).toBe(true);
     expect(harness("gemini", "local").p.isFullyLocal).toBe(false);
-    expect(harness("ollama", "groq").p.isFullyLocal).toBe(false);
+    expect(harness("ollama", "gemini").p.isFullyLocal).toBe(false);
   });
 
   it("isFullyLocal: OpenAI互換でも base_url が loopback なら端末内完結（#593）", () => {
@@ -49,7 +49,7 @@ describe("createPrivacy", () => {
     expect(harness("openai", "local", "https://api.openai.com").p.isFullyLocal).toBe(false);
     expect(harness("openai", "local", "").p.isFullyLocal).toBe(false);
     // localhost でも STT がクラウドなら false。
-    expect(harness("openai", "groq", "http://localhost:4000").p.isFullyLocal).toBe(false);
+    expect(harness("openai", "gemini", "http://localhost:4000").p.isFullyLocal).toBe(false);
   });
 
   it("isLoopbackUrl: loopback だけ true、LAN/リモート/不正は false（#593）", () => {
@@ -64,7 +64,7 @@ describe("createPrivacy", () => {
   });
 
   it("makeOffline はローカルへ切替え STT 同期を呼ぶ", () => {
-    const h = harness("gemini", "groq");
+    const h = harness("gemini", "gemini");
     h.p.makeOffline();
     expect(h.provider).toBe("ollama");
     expect(h.stt).toBe("local");
@@ -72,7 +72,7 @@ describe("createPrivacy", () => {
   });
 
   it("setOfflineMode(true) は永続化しローカル固定する", () => {
-    const h = harness("gemini", "groq");
+    const h = harness("gemini", "gemini");
     h.p.setOfflineMode(true);
     flushSync();
     expect(h.p.offlineMode).toBe(true);
@@ -81,7 +81,7 @@ describe("createPrivacy", () => {
   });
 
   it("setOfflineMode(false) は固定解除・切替えしない", () => {
-    const h = harness("gemini", "groq");
+    const h = harness("gemini", "gemini");
     h.p.setOfflineMode(false);
     flushSync();
     expect(h.p.offlineMode).toBe(false);

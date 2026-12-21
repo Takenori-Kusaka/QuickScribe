@@ -19,7 +19,7 @@
 | [0013](0013-system-audio-loopback-and-source-unification.md) | システム音ループバックと「録音ソース」抽象の統一（S1.3） | Accepted |
 | [0014](0014-physical-trigger-integration.md) | 物理トリガー連携（ホットキー橋渡し＋start/stop分離＋モーメンタリ） | Accepted |
 | [0015](0015-introspective-tags-and-cross-entry-discovery.md) | 内省タグと横断発見（S4.3・段階実装） | Accepted |
-| [0016](0016-cloud-stt-providers.md) | クラウドSTTプロバイダ（Groq/OpenAI/Deepgram/Azure） | Accepted |
+| [0016](0016-cloud-stt-providers.md) | クラウドSTTプロバイダ（Groq/OpenAI/Deepgram/Azure） | Accepted（一部 Superseded by 0037） |
 | [0017](0017-schema-versioning-and-migration.md) | スキーマ版管理と非破壊マイグレーション（S5.3/S4.4） | Accepted |
 | [0018](0018-output-language-translation.md) | 整形出力言語（翻訳）を専用の永続設定・1パスで提供（2パス撤回） | Accepted |
 | [0019](0019-privacy-indicator-and-offline-mode.md) | プライバシー状態の可視化と「オフラインにする」導線 | Accepted |
@@ -40,3 +40,4 @@
 | [0034](0034-dependency-vulnerability-release-criteria.md) | 依存脆弱性のリリース判定基準（4ソース判定・到達可能性の2軸・受容記録） | **Proposed** |
 | [0035](0035-agent-session-concurrency-control.md) | エージェント並行セッションの排他（worktree 分離＋マシン単位 lock） | **Proposed** |
 | [0036](0036-gemini-transcribe-cloud-stt.md) | Gemini Transcribe をクラウドSTTに追加（ADR-0016 Phase C） | Accepted |
+| [0037](0037-stt-option-curation.md) | STT選択肢の精選（5軸・パレート） | Accepted |
