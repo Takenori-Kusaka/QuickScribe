@@ -149,6 +149,7 @@
     "tip_stt_warn_1": "⚠ Cloud transcription ",
     "tip_stt_warn_strong": "sends audio off your device (to {provider})",
     "tip_stt_warn_2": ". Each provider states it does not use API audio for training by default, but if privacy matters use “Local”. Keys are stored in this device’s secure storage.",
+    "tip_stt_warn_gemini_free": "⚠ On the Gemini API free tier (projects without billing), submitted audio may be used to improve Google products and may be read by human reviewers. Use a key from a billing-enabled project for personal audio such as journals.",
     "tip_whisper_1": "Local whisper runs entirely on-device (audio is never sent out). For mostly-Japanese, ",
     "tip_whisper_2": " is highly accurate. The selected model is downloaded automatically on first recording (large models take time).",
     "tip_model_download": "Models are downloaded on first use and stored on your device (not bundled with the app). The size shown is the approximate download size.",
@@ -281,19 +282,22 @@
       "groq": "Groq (whisper-large-v3-turbo, fast & affordable)",
       "openai": "OpenAI (gpt-4o-transcribe)",
       "deepgram": "Deepgram (nova-3)",
-      "azure": "Azure AI Speech (fast transcription)"
+      "azure": "Azure AI Speech (fast transcription)",
+      "gemini": "Google Gemini Transcribe (gemini-transcribe-1, high accuracy, keeps fillers)"
     },
     "stt_key_ph": {
       "groq": "gsk_...",
       "openai": "sk-...",
       "deepgram": "Deepgram API key",
-      "azure": "Azure Speech resource key"
+      "azure": "Azure Speech resource key",
+      "gemini": "AIza... (Google AI Studio API key)"
     },
     "stt_model_ph": {
       "groq": "whisper-large-v3-turbo",
       "openai": "gpt-4o-transcribe",
       "deepgram": "nova-3",
-      "azure": "(not needed)"
+      "azure": "(not needed)",
+      "gemini": "gemini-transcribe-1"
     },
     "styles": {
       "structured": {
@@ -420,6 +424,7 @@
       "E_CLOUD_STT_HTTP": "Cloud STT communication failed: {detail}",
       "E_CLOUD_STT_STATUS": "Cloud STT error: {detail}",
       "E_CLOUD_STT_PARSE": "Failed to parse the cloud STT response: {detail}",
+      "E_CLOUD_STT_TOO_LARGE": "The audio is too large to send to cloud STT in one request (split recordings longer than about 6 hours).",
       "E_AZURE_NO_RESOURCE": "The Azure resource name is not set (please enter it in Settings).",
       "E_MODEL_DOWNLOAD": "Failed to download the model: {detail}",
       "E_SIGV4_PARAMS": "Failed to build SigV4 parameters: {detail}",

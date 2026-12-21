@@ -149,6 +149,7 @@
     "tip_stt_warn_1": "⚠ 云端转写会",
     "tip_stt_warn_strong": "将音频发送到设备之外（发往 {provider}）",
     "tip_stt_warn_2": "。各服务商均声明默认不会将 API 音频用于训练，但如重视隐私请使用「本地」。密钥保存在本设备的安全存储区。",
+    "tip_stt_warn_gemini_free": "⚠ 在 Gemini API 免费层（未启用结算的项目）中，发送的音频可能被用于改进 Google 产品，并可能由人工审核。日记等个人音频请仅使用已启用结算的项目的密钥。",
     "tip_whisper_1": "本地 whisper 完全在设备内完成（音频不会外发）。以中文/日文为主时，",
     "tip_whisper_2": " 精度较高。所选模型会在首次录音时自动下载（较大的模型会比较耗时）。",
     "tip_model_download": "模型在首次使用时下载并保存在本机（不随应用打包）。显示的大小为下载容量的估计。",
@@ -281,19 +282,22 @@
       "groq": "Groq（whisper-large-v3-turbo，快速、低价）",
       "openai": "OpenAI (gpt-4o-transcribe)",
       "deepgram": "Deepgram (nova-3)",
-      "azure": "Azure AI Speech (fast transcription)"
+      "azure": "Azure AI Speech (fast transcription)",
+      "gemini": "Google Gemini Transcribe（gemini-transcribe-1・高精度・保留语气词）"
     },
     "stt_key_ph": {
       "groq": "gsk_...",
       "openai": "sk-...",
       "deepgram": "Deepgram API 密钥",
-      "azure": "Azure Speech 资源密钥"
+      "azure": "Azure Speech 资源密钥",
+      "gemini": "AIza...（Google AI Studio 的 API 密钥）"
     },
     "stt_model_ph": {
       "groq": "whisper-large-v3-turbo",
       "openai": "gpt-4o-transcribe",
       "deepgram": "nova-3",
-      "azure": "（无需）"
+      "azure": "（无需）",
+      "gemini": "gemini-transcribe-1"
     },
     "styles": {
       "structured": {
@@ -420,6 +424,7 @@
       "E_CLOUD_STT_HTTP": "云端 STT 通信失败：{detail}",
       "E_CLOUD_STT_STATUS": "云端 STT 错误：{detail}",
       "E_CLOUD_STT_PARSE": "解析云端 STT 响应失败：{detail}",
+      "E_CLOUD_STT_TOO_LARGE": "音频过大，无法一次性发送到云端 STT（请拆分约 6 小时以上的录音）。",
       "E_AZURE_NO_RESOURCE": "未设置 Azure 资源名称（请在设置中输入）。",
       "E_MODEL_DOWNLOAD": "下载模型失败：{detail}",
       "E_SIGV4_PARAMS": "构建 SigV4 参数失败：{detail}",

@@ -287,6 +287,7 @@
     openai: "",
     deepgram: "",
     azure: "",
+    gemini: "",
   });
   // STT設定をバックエンドへ反映。ローカルは whisperModel、クラウドは sttModel を model として渡す。
   async function syncSttSettings() {
@@ -1995,6 +1996,10 @@
                 })}</strong
               >{$_("settings.tip_stt_warn_2")}
             </p>
+            {#if sttProvider === "gemini"}
+              <!-- ADR-0036: 無料枠は学習・人手レビュー対象（Gemini API Additional Terms）。課金キー限定を促す。 -->
+              <p class="tip warn">{$_("settings.tip_stt_warn_gemini_free")}</p>
+            {/if}
           {:else}
             <label>
               {$_("settings.stt_model")}

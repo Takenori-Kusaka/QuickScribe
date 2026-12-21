@@ -777,6 +777,176 @@ impl TranscriptionEngine for AzureSttEngine {
     }
 }
 
+/// Gemini Transcribe（`gemini-transcribe-1` / ADR-0036 = ADR-0016 Phase C）。
+/// `POST generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`・`x-goog-api-key`認証。
+/// 音声は Ogg Opus(24kbps) を inlineData で同梱（WAV比 ~1/10。inline 上限 100MB で約 6 時間まで一括）。
+/// `mode=VERBATIM` 固定: フィラー・言い淀みを残す（コア価値＝ニュアンス保持 / SMART は削除するため使わない）。
+/// 本文は `candidates[0].content.parts[].audioTranscription.text`（parts は区切り無しで並ぶため改行で連結）。
+pub struct GeminiSttEngine {
+    pub model: String,
+    pub api_key: String,
+}
+
+/// inlineData のリクエスト上限（公式: 100MB/リクエスト）。base64 後の本文がこれを超えるなら送らない。
+const GEMINI_INLINE_LIMIT: usize = 100 * 1024 * 1024;
+
+/// 標準 base64（RFC 4648・パディングあり）。依存追加を避けるための最小実装。
+pub(crate) fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// アプリの言語コードを BCP-47 に寄せる。ja は公式設定例どおり ja-JP、他は素通し（素の言語タグも有効）。
+pub(crate) fn gemini_language_code(lang: &str) -> String {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "ja" => "ja-JP".into(),
+        _ => lang.trim().to_string(),
+    }
+}
+
+/// generateContent のリクエスト本文（音声は base64 済みで受け取る）。
+pub(crate) fn gemini_request_body(audio_b64: &str, mime: &str, lang: Option<&str>, timestamps: bool) -> serde_json::Value {
+    let mut cfg = serde_json::json!({ "mode": "VERBATIM" });
+    if let Some(l) = lang.filter(|l| !l.trim().is_empty()) {
+        cfg["languageCodes"] = serde_json::json!([gemini_language_code(l)]);
+    }
+    if timestamps {
+        cfg["wordTimestamp"] = serde_json::json!(true);
+    }
+    serde_json::json!({
+        "contents": [{ "role": "user", "parts": [{ "inlineData": { "mimeType": mime, "data": audio_b64 } }] }],
+        "generationConfig": { "audioTranscriptionConfig": cfg },
+    })
+}
+
+/// "12.340s" 形式のオフセットを秒へ。
+fn parse_offset_secs(s: &str) -> Option<f64> {
+    s.trim().trim_end_matches('s').parse::<f64>().ok()
+}
+
+fn hms(secs: f64) -> String {
+    let t = secs.max(0.0) as u64;
+    format!("[{:02}:{:02}:{:02}]", t / 3600, (t / 60) % 60, t % 60)
+}
+
+/// 応答から本文を組み立てる。timestamps=false: part の text を改行連結。
+/// timestamps=true: 単語タイムスタンプから文末（。？！?!）単位で行を切り、行頭に [HH:MM:SS] を付す
+/// （ローカル whisper の `-t` 出力と同じ体裁）。単語が無い part は text をそのまま 1 行にする。
+pub(crate) fn gemini_response_text(v: &serde_json::Value, timestamps: bool) -> String {
+    let parts = v
+        .pointer("/candidates/0/content/parts")
+        .and_then(|p| p.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    for part in &parts {
+        let at = part.get("audioTranscription");
+        let text = at
+            .and_then(|a| a.get("text"))
+            .or_else(|| part.get("text"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let words = at.and_then(|a| a.get("words")).and_then(|w| w.as_array());
+        match (timestamps, words) {
+            (true, Some(ws)) if !ws.is_empty() => {
+                let mut cur = String::new();
+                let mut start: Option<f64> = None;
+                for w in ws {
+                    let word = w.get("word").and_then(|x| x.as_str()).unwrap_or("");
+                    if word.is_empty() {
+                        continue;
+                    }
+                    if start.is_none() {
+                        start = w.get("startOffset").and_then(|x| x.as_str()).and_then(parse_offset_secs);
+                    }
+                    // 英数字どうしの境界だけ空白を入れる（日本語は詰める）。
+                    if cur.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
+                        && word.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+                    {
+                        cur.push(' ');
+                    }
+                    cur.push_str(word);
+                    if word.ends_with(['。', '？', '！', '?', '!']) {
+                        lines.push(format!("{} {}", hms(start.unwrap_or(0.0)), cur.trim()));
+                        cur.clear();
+                        start = None;
+                    }
+                }
+                if !cur.trim().is_empty() {
+                    lines.push(format!("{} {}", hms(start.unwrap_or(0.0)), cur.trim()));
+                }
+            }
+            _ => {
+                if !text.is_empty() {
+                    lines.push(text);
+                }
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+impl TranscriptionEngine for GeminiSttEngine {
+    fn transcribe(
+        &self,
+        audio: &[f32],
+        lang: Option<&str>,
+        timestamps: bool,
+        mut on_progress: Box<dyn FnMut(i32) + Send>,
+        mut on_segment: Box<dyn FnMut(String) + Send>,
+    ) -> Result<String, String> {
+        if self.api_key.trim().is_empty() {
+            return Err(crate::errcode::E_CLOUD_STT_NO_KEY.into());
+        }
+        on_progress(5);
+        let opus = crate::audio_save::encode_opus_bytes(audio, 16_000, 1)?;
+        let b64 = base64_encode(&opus);
+        if b64.len() > GEMINI_INLINE_LIMIT {
+            return Err(crate::errcode::ec(
+                crate::errcode::E_CLOUD_STT_TOO_LARGE,
+                format!("{} MB > 100 MB", b64.len() / (1024 * 1024)),
+            ));
+        }
+        let body = gemini_request_body(&b64, "audio/ogg", lang, timestamps);
+        drop(b64);
+        let url = format!(
+            "{}/v1beta/models/{}:generateContent",
+            crate::api_base("https://generativelanguage.googleapis.com", "QS_TEST_GEMINI_STT_BASE"),
+            self.model.trim()
+        );
+        on_progress(30);
+        let payload = serde_json::to_vec(&body).map_err(|e| crate::errcode::ec(crate::errcode::E_CLOUD_STT_PARSE, e))?;
+        let agent = crate::proxy::build_agent_for_url(&url);
+        let json = read_json_response(
+            agent
+                .post(&url)
+                .config()
+                .http_status_as_error(false)
+                .build()
+                .header("x-goog-api-key", self.api_key.trim())
+                .header("Content-Type", "application/json")
+                .send(&payload[..]),
+        )?;
+        let text = gemini_response_text(&json, timestamps);
+        on_progress(100);
+        if !text.is_empty() {
+            on_segment(text.clone());
+        }
+        Ok(text)
+    }
+}
+
 /// ローカル whisper.cpp 実装（既定エンジン / ADR-0002）。
 pub struct LocalWhisperEngine {
     pub model_path: std::path::PathBuf,
@@ -810,7 +980,7 @@ impl TranscriptionEngine for LocalWhisperEngine {
 
 /// STT解決の設定（S2.3/S2.4）。provider と鍵/モデル、ローカル用モデルパスを束ねる。
 pub struct SttConfig {
-    /// "local"(既定) / "groq" / "openai" / "deepgram" / "azure"。
+    /// "local"(既定) / "groq" / "openai" / "deepgram" / "azure" / "gemini"。
     pub provider: String,
     /// クラウドのモデルID（空ならプロバイダ既定）。
     pub model: String,
@@ -836,6 +1006,8 @@ pub enum SttProvider {
     OpenAi,
     Deepgram,
     Azure,
+    /// Gemini Transcribe（ADR-0036）。
+    Gemini,
 }
 
 impl SttProvider {
@@ -846,6 +1018,7 @@ impl SttProvider {
             "openai" => Self::OpenAi,
             "deepgram" => Self::Deepgram,
             "azure" => Self::Azure,
+            "gemini" => Self::Gemini,
             _ => Self::Local,
         }
     }
@@ -862,6 +1035,7 @@ impl SttProvider {
             Self::Groq => "whisper-large-v3-turbo",
             Self::OpenAi => "gpt-4o-transcribe",
             Self::Deepgram => "nova-3",
+            Self::Gemini => "gemini-transcribe-1",
             Self::Azure | Self::Local => "",
         }
     }
@@ -888,6 +1062,10 @@ impl SttProvider {
                 api_key: cfg.api_key,
             }),
             Self::Deepgram => Box::new(DeepgramSttEngine {
+                model: model(self.default_model()),
+                api_key: cfg.api_key,
+            }),
+            Self::Gemini => Box::new(GeminiSttEngine {
                 model: model(self.default_model()),
                 api_key: cfg.api_key,
             }),
@@ -1206,6 +1384,8 @@ mod tests {
         assert!(is_cloud_provider("OpenAI"));
         assert!(is_cloud_provider("deepgram"));
         assert!(is_cloud_provider("azure"));
+        assert!(is_cloud_provider("gemini"));
+        assert!(is_cloud_provider("Gemini"));
         assert!(!is_cloud_provider("local"));
         assert!(!is_cloud_provider(""));
     }
@@ -1408,6 +1588,62 @@ mod tests {
     }
 
     #[test]
+    fn gemini_engine_http_paths() {
+        // 成功: x-goog-api-key 認証・モデル名入りパス・Ogg Opus を inlineData・VERBATIM 指定。
+        let (base, seen) = serve(vec![Route::json(
+            "gemini-transcribe-1:generateContent",
+            200,
+            r#"{"candidates":[{"content":{"parts":[{"audioTranscription":{"text":"えっと、ジェミニの本文"}}]}}]}"#,
+        )]);
+        {
+            let _g = set_envs(&[("QS_TEST_GEMINI_STT_BASE", &base)]);
+            let engine = GeminiSttEngine {
+                model: "gemini-transcribe-1".into(),
+                api_key: "gk".into(),
+            };
+            let (r, progress, segments) = run_engine(&engine, &[0.1; 1600]);
+            assert_eq!(r.unwrap(), "えっと、ジェミニの本文");
+            assert_eq!(progress, vec![5, 30, 100]);
+            assert_eq!(segments, vec!["えっと、ジェミニの本文".to_string()]);
+            let req = seen.lock().unwrap()[0].clone();
+            assert!(req.contains("/v1beta/models/gemini-transcribe-1:generateContent"), "{req}");
+            assert!(req.to_ascii_lowercase().contains("x-goog-api-key: gk"), "{req}");
+            assert!(req.contains("\"mimeType\":\"audio/ogg\""), "Opus で送る: {req}");
+            assert!(req.contains("\"mode\":\"VERBATIM\""), "逐語固定: {req}");
+            assert!(req.contains("ja-JP"), "{req}");
+        }
+        // HTTP エラーは状態と短い詳細で surface（R6）。
+        let (base2, _) = serve(vec![Route::json("generateContent", 402, r#"{"error":{"message":"credits depleted"}}"#)]);
+        {
+            let _g = set_envs(&[("QS_TEST_GEMINI_STT_BASE", &base2)]);
+            let engine = GeminiSttEngine {
+                model: "gemini-transcribe-1".into(),
+                api_key: "gk".into(),
+            };
+            let (r, _, segments) = run_engine(&engine, &[0.1; 1600]);
+            let e = r.unwrap_err();
+            assert!(e.contains("402") && e.contains("credits depleted"), "{e}");
+            assert!(segments.is_empty());
+        }
+    }
+
+    /// 実 API での疎通（手動）。`QS_GEMINI_LIVE_KEY` と `QS_GEMINI_LIVE_AUDIO` を与えたときだけ走る。
+    #[test]
+    #[ignore = "実キーと音声が必要（手動検証用）"]
+    fn gemini_engine_live() {
+        let (Ok(key), Ok(audio)) = (std::env::var("QS_GEMINI_LIVE_KEY"), std::env::var("QS_GEMINI_LIVE_AUDIO")) else {
+            return;
+        };
+        let samples = decode_to_16k_mono(Path::new(&audio)).unwrap();
+        let engine = GeminiSttEngine { model: "gemini-transcribe-1".into(), api_key: key };
+        let t = engine
+            .transcribe(&samples, Some("ja"), std::env::var("QS_TIMESTAMPS").is_ok(), Box::new(|_| {}), Box::new(|_| {}))
+            .unwrap();
+        eprintln!("{t}");
+        assert!(!t.trim().is_empty());
+    }
+
+    #[test]
     fn azure_engine_http_paths() {
         let engine = AzureSttEngine {
             resource: "res".into(),
@@ -1488,5 +1724,78 @@ mod tests {
         // 48k→16k で約1/3（プリスキップ等の誤差は許容）。
         assert!((6000..10000).contains(&out.len()), "想定外の長さ: {}", out.len());
         assert!(out.iter().any(|&s| s.abs() > 0.05), "無音でない");
+    }
+
+    // ─── Gemini Transcribe（ADR-0036） ───
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(&[0xfb, 0xff]), "+/8=");
+    }
+
+    #[test]
+    fn gemini_provider_parse_default_model_and_cloud() {
+        assert_eq!(SttProvider::parse("gemini"), SttProvider::Gemini);
+        assert!(SttProvider::Gemini.is_cloud());
+        assert_eq!(SttProvider::Gemini.default_model(), "gemini-transcribe-1");
+    }
+
+    #[test]
+    fn gemini_request_is_verbatim_with_bcp47_language() {
+        let b = gemini_request_body("QUJD", "audio/ogg", Some("ja"), false);
+        assert_eq!(b.pointer("/contents/0/parts/0/inlineData/mimeType").unwrap(), "audio/ogg");
+        assert_eq!(b.pointer("/contents/0/parts/0/inlineData/data").unwrap(), "QUJD");
+        let cfg = b.pointer("/generationConfig/audioTranscriptionConfig").unwrap();
+        // フィラー保持のため逐語固定（SMART は言い淀みを削除する）。
+        assert_eq!(cfg["mode"], "VERBATIM");
+        assert_eq!(cfg["languageCodes"], serde_json::json!(["ja-JP"]));
+        assert!(cfg.get("wordTimestamp").is_none());
+    }
+
+    #[test]
+    fn gemini_request_auto_language_and_timestamps() {
+        let b = gemini_request_body("", "audio/ogg", None, true);
+        let cfg = b.pointer("/generationConfig/audioTranscriptionConfig").unwrap();
+        assert!(cfg.get("languageCodes").is_none(), "未指定は自動判定");
+        assert_eq!(cfg["wordTimestamp"], true);
+        assert_eq!(gemini_language_code("en"), "en");
+    }
+
+    #[test]
+    fn gemini_response_joins_parts_with_newline() {
+        let v = serde_json::json!({"candidates":[{"content":{"parts":[
+            {"text":"えっと、今日は","audioTranscription":{"text":"えっと、今日は"}},
+            {"audioTranscription":{"text":"晴れでした。"}}
+        ]}}]});
+        assert_eq!(gemini_response_text(&v, false), "えっと、今日は\n晴れでした。");
+        assert_eq!(gemini_response_text(&serde_json::json!({}), false), "");
+    }
+
+    #[test]
+    fn gemini_response_timestamps_split_by_sentence() {
+        let v = serde_json::json!({"candidates":[{"content":{"parts":[
+            {"audioTranscription":{"text":"はい。SaaS API です。","words":[
+                {"word":"は","startOffset":"1.5s"},{"word":"い。","startOffset":"1.7s"},
+                {"word":"SaaS","startOffset":"65.0s"},{"word":"API","startOffset":"65.4s"},
+                {"word":"です。","startOffset":"65.9s"}
+            ]}}
+        ]}}]});
+        assert_eq!(
+            gemini_response_text(&v, true),
+            "[00:00:01] はい。\n[00:01:05] SaaS APIです。"
+        );
+    }
+
+    #[test]
+    fn gemini_without_key_errors_before_sending() {
+        let e = GeminiSttEngine { model: "gemini-transcribe-1".into(), api_key: " ".into() }
+            .transcribe(&[0.0; 1600], Some("ja"), false, Box::new(|_| {}), Box::new(|_| {}))
+            .unwrap_err();
+        assert_eq!(e, crate::errcode::E_CLOUD_STT_NO_KEY);
     }
 }
