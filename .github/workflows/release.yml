@@ -10,6 +10,19 @@ on:
   push:
     tags:
       - "v*"
+  # 3) 手動再実行(workflow_dispatch)。既存リリースの一部アーキだけ失敗したときに、
+  #    ワークフロー修正後のビルドでアセットを補う(v1.15.0 の Windows 失敗で追加)。
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "アセットを添付する既存リリースのタグ(vX.Y.Z)"
+        required: true
+        type: string
+      only:
+        description: "ビルドするアーキ(all / linux-x64 / windows-x64 / windows-arm64)"
+        required: false
+        default: "all"
+        type: string
   workflow_call:
     inputs:
       tag:
@@ -53,6 +66,11 @@ jobs:
             label: windows-arm64
             rust_target: aarch64-pc-windows-msvc
             tauri_args: "--config src-tauri/tauri.release.conf.json --target aarch64-pc-windows-msvc"
+        # workflow_dispatch の only 指定時は対象外のアーキを除外する(未指定/all は全アーキ)。
+        exclude:
+          - label: ${{ (inputs.only != '' && inputs.only != 'all' && inputs.only != 'linux-x64') && 'linux-x64' || 'none' }}
+          - label: ${{ (inputs.only != '' && inputs.only != 'all' && inputs.only != 'windows-x64') && 'windows-x64' || 'none' }}
+          - label: ${{ (inputs.only != '' && inputs.only != 'all' && inputs.only != 'windows-arm64') && 'windows-arm64' || 'none' }}
     runs-on: ${{ matrix.os }}
     steps:
       # workflow_call 経由(release-please)はタグを明示 checkout。タグ push 経由は github.ref がタグ。
@@ -164,6 +182,16 @@ jobs:
             # ggml は新しい STL 機能に依存しないため、Microsoft 公式の抑止マクロで版ずれチェックだけ外す。
             echo "CMAKE_CXX_FLAGS=--target=arm64-pc-windows-msvc -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
           } >> "$GITHUB_ENV"
+
+      # sherpa-rs-sys(diarization)の build.rs は共有DLLを target/<triple>/release/deps へ
+      # 存在確認なしでコピーし、親ディレクトリが無いと panic する(v1.15.0 の x64 失敗)。
+      # 先に作っておく。SHERPA_BUILD_DEBUG で再発時にコピー失敗の理由をログに残す。
+      - name: Pre-create cargo deps dir for sherpa-rs DLL copy (Windows)
+        if: runner.os == 'Windows' && matrix.rust_target != ''
+        shell: bash
+        run: |
+          mkdir -p "src-tauri/target/${{ matrix.rust_target }}/release/deps"
+          echo "SHERPA_BUILD_DEBUG=1" >> "$GITHUB_ENV"
 
       - name: Build and publish release
         uses: tauri-apps/tauri-action@v1
