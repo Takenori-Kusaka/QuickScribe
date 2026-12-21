@@ -160,7 +160,9 @@ jobs:
             echo "CMAKE_C_COMPILER=clang-cl"
             echo "CMAKE_CXX_COMPILER=clang-cl"
             echo "CMAKE_C_FLAGS=--target=arm64-pc-windows-msvc"
-            echo "CMAKE_CXX_FLAGS=--target=arm64-pc-windows-msvc"
+            # windows-latest の MSVC STL 14.52 は Clang 22 以上を要求する(STL1000)が、ランナーの LLVM は 20。
+            # ggml は新しい STL 機能に依存しないため、Microsoft 公式の抑止マクロで版ずれチェックだけ外す。
+            echo "CMAKE_CXX_FLAGS=--target=arm64-pc-windows-msvc -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
           } >> "$GITHUB_ENV"
 
       - name: Build and publish release
