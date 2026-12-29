@@ -194,7 +194,10 @@
     "backend_cpu": "CPU build",
     "backend_vulkan": "GPU build Vulkan",
     "diarize": "Distinguish speakers",
-    "tip_diarize": "Detect multiple speakers and label each one (downloads speaker-recognition data on first use). For meeting and interview recordings."
+    "tip_diarize": "Detect multiple speakers and label each one (downloads speaker-recognition data on first use). For meeting and interview recordings.",
+    "source_dual": "Microphone + system audio (separate tracks, tells you and others apart)",
+    "tip_record_source_dual": "\"Separate tracks\" records your voice (microphone) and the other side (system audio) separately, transcribes both and merges them into one transcript labeled [Me] / [Other] ([Other 1], [Other 2]… for several people). Transcription takes two passes, and cloud transcription costs up to 2×. Headphones are recommended.",
+    "stt_dual_cost_note": "With the \"separate tracks\" source, the microphone and system audio are sent separately, so cloud cost is up to 2× (silent tracks are not sent)."
   },
   "speakers": {
     "rename_head": "Speaker names",
@@ -473,7 +476,8 @@
       "E_YTDLP_NOT_FOUND": "yt-dlp was not found. Please ensure it is installed.",
       "E_YTDLP_DOWNLOAD": "Failed to download yt-dlp: {detail}",
       "E_YTDLP_EXEC": "Failed to download audio: {detail}",
-      "E_YTDLP_INVALID_URL": "Invalid video URL. Please provide a YouTube or Twitch URL: {detail}"
+      "E_YTDLP_INVALID_URL": "Invalid video URL. Please provide a YouTube or Twitch URL: {detail}",
+      "E_DUAL_UNSUPPORTED": "Recording microphone and system audio as separate tracks is not supported on this platform."
     },
     "unknown": "An unknown error occurred."
   },
@@ -507,5 +511,10 @@
     "warn_reconnecting": "{source}: the device changed, reconnecting… (recording continues)",
     "warn_lost": "{source}: device not found. Check the connection (recording resumes automatically when it is back).",
     "headphones_hint": "Headphones are recommended. With speakers, the other person's voice also reaches your microphone (duplicates are removed automatically, but not perfectly)."
+  },
+  "dual": {
+    "label_me": "Me",
+    "label_other": "Other",
+    "label_other_prefix": "Other "
   }
 }

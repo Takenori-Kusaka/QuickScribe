@@ -194,7 +194,10 @@
     "backend_cpu": "CPU版",
     "backend_vulkan": "GPU版 Vulkan",
     "diarize": "区分说话人",
-    "tip_diarize": "检测多位说话人并分别标注（首次使用时下载说话人识别数据）。适合会议和访谈录音。"
+    "tip_diarize": "检测多位说话人并分别标注（首次使用时下载说话人识别数据）。适合会议和访谈录音。",
+    "source_dual": "麦克风 + 系统声音（分轨，区分自己和对方）",
+    "tip_record_source_dual": "“分轨”会分别录制你的声音（麦克风）和对方的声音（系统声音），分别转写后合并为一份带 [我] / [对方] 标记的文字稿（多人时为 [对方1] [对方2]…）。转写需要两次，使用云端转写时费用最多为 2 倍。建议使用耳机。",
+    "stt_dual_cost_note": "录音来源为“分轨”时，麦克风和系统声音会分别发送，因此云端费用最多为 2 倍（无声的音轨不会发送）。"
   },
   "speakers": {
     "rename_head": "说话人名称",
@@ -473,7 +476,8 @@
       "E_YTDLP_NOT_FOUND": "未找到 yt-dlp。请确保已安装。",
       "E_YTDLP_DOWNLOAD": "下载 yt-dlp 失败: {detail}",
       "E_YTDLP_EXEC": "下载音频失败: {detail}",
-      "E_YTDLP_INVALID_URL": "无效的视频 URL。请提供 YouTube 或 Twitch 的 URL: {detail}"
+      "E_YTDLP_INVALID_URL": "无效的视频 URL。请提供 YouTube 或 Twitch 的 URL: {detail}",
+      "E_DUAL_UNSUPPORTED": "此平台不支持将麦克风与系统声音分轨录制。"
     },
     "unknown": "发生了未知错误。"
   },
@@ -507,5 +511,10 @@
     "warn_reconnecting": "{source}：设备已切换，正在重新连接…（录音仍在继续）",
     "warn_lost": "{source}：找不到设备。请检查连接（恢复后会自动继续录音）。",
     "headphones_hint": "建议使用耳机。使用扬声器时，对方的声音也会进入你的麦克风（重复内容会自动去除，但并不完美）。"
+  },
+  "dual": {
+    "label_me": "我",
+    "label_other": "对方",
+    "label_other_prefix": "对方"
   }
 }

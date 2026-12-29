@@ -10,7 +10,7 @@
   import { onMount, onDestroy } from "svelte";
   import { estimateRemaining, formatRemaining } from "./lib/note";
   import { parseCorrections, applyCorrections, type Correction } from "./lib/corrections";
-  import { detectSpeakers, buildSpeakerRenames } from "./lib/speakers";
+  import { detectAllSpeakers, buildSpeakerRenames, SPEAKER_PREFIX } from "./lib/speakers";
   import { errorText, ERR_CODE_SEP } from "./lib/errors";
   import { modal } from "./lib/a11y";
   import { kindLabel } from "./lib/entry";
@@ -874,7 +874,10 @@
   // 置換ロジックは新設せず既存の一括置換(applyCorrections)を再利用する(R9)。
   let speakerNames = $state<Record<string, string>>({});
   // 本文から検出した話者(昇順・一意)。空ならリネームUIは出さない(R10)。
-  const detectedSpeakers = $derived(detectSpeakers(transcript ?? ""));
+  // 別トラック録音（ADR-0038）の相手ラベル [相手N] も同じリネーム UI に載せる。
+  const detectedSpeakers = $derived(
+    detectAllSpeakers(transcript ?? "", [SPEAKER_PREFIX, $_("dual.label_other_prefix")]),
+  );
   // 入力した名前で [話者N]→[名前] を全置換し、本文を更新・保存する。
   async function applySpeakerNames() {
     if (!transcript) return;
@@ -966,7 +969,15 @@
       // 文字起こしはバックグラウンドのジョブキューで走る（録音はすぐ再開できる＝非同期）。
       // 結果は job-* イベントで jobs[] に届く。処理中インジケータは activeJobs から導出。
       try {
-        await invoke("stop_recording", { timestamps: includeTimestamps });
+        // 別トラック録音（ADR-0038）の話者ラベルは UI 言語で渡す（他のソースでは使われない）。
+        await invoke("stop_recording", {
+          timestamps: includeTimestamps,
+          labels: {
+            me: $_("dual.label_me"),
+            other: $_("dual.label_other"),
+            otherPrefix: $_("dual.label_other_prefix"),
+          },
+        });
       } catch (e) {
         error = $_("errors.record_stop_failed", { values: { detail: errorText(e, $_) } });
       }
@@ -1954,6 +1965,7 @@
               <option value="input|">{$_("settings.source_default_mic")}</option>
               {#if IS_WINDOWS}
                 <option value="mix|">{$_("settings.source_mix")}</option>
+                <option value="dual|">{$_("settings.source_dual")}</option>
               {/if}
               {#each device.audioSources as s}
                 <option value={`${s.kind}|${s.id}`}>{s.label}</option>
@@ -1968,6 +1980,9 @@
             </button>
           </div>
           <p class="tip">{$_("settings.tip_record_source")}</p>
+          {#if inputDeviceKind === "dual"}
+            <p class="tip">{$_("settings.tip_record_source_dual")}</p>
+          {/if}
         </details>
       {/if}
 
@@ -2019,6 +2034,7 @@
             </tbody>
           </table>
           <p class="tip">{$_("settings.stt_axes.note")}</p>
+          <p class="tip">{$_("settings.stt_dual_cost_note")}</p>
           <!-- GPU実行(ADR-0028): Vulkan変種ビルドで表示。既定ON=起動時にGPUデバイスを検出し
                使えれば速度最適なGPUを自動選択。デバイス/ドライバ未検出ならCPU実行である旨を示す。
                ユーザーが明示的に無効化できるよう操作可能にし、未検出環境での表示矛盾も解消する。 -->

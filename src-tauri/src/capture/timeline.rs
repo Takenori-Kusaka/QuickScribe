@@ -74,6 +74,14 @@ impl TrackTimeline {
         t
     }
 
+    /// 既存のセグメント列から作る（テスト/偽キャプチャ用）。
+    pub fn from_segments(segments: Vec<Segment>) -> Self {
+        Self {
+            segments,
+            ..Self::default()
+        }
+    }
+
     pub fn segments(&self) -> &[Segment] {
         &self.segments
     }

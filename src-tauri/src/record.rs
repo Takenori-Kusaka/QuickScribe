@@ -46,8 +46,20 @@ impl Capture {
     }
 }
 
-/// 録音中のハンドル。1ソース（マイク/ループバック）または複数ソース（ミックス）を保持する。
+/// 録音の組み立て方（停止時の出力形を決める）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// 1 ソース（マイク or ループバック）。
+    Single,
+    /// マイク＋システム音を 1 本に合成（S1.3 Phase1）。
+    Mix,
+    /// マイク＋システム音を 2 本の別トラックで返す（ADR-0038 決定1）。captures[0]=マイク, [1]=システム音。
+    Dual,
+}
+
+/// 録音中のハンドル。1ソース（マイク/ループバック）または複数ソース（ミックス/別トラック）を保持する。
 pub struct Recording {
+    mode: Mode,
     captures: Vec<Capture>,
     /// ライブ監視スレッド（停止フラグ・スレッド）。監視先が無い（テスト等）なら None。
     monitor: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
@@ -67,6 +79,23 @@ pub enum KeepRaw {
     No,
 }
 
+/// 保存用の原音（インターリーブ f32）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawAudio {
+    pub samples: Vec<f32>,
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+/// 別トラック録音の停止後データ（ADR-0038）。2 本は同じ時間軸（録音開始=0）の 16k mono。
+pub struct DualRecorded {
+    pub mic16k: Vec<f32>,
+    pub system16k: Vec<f32>,
+    /// 保存用の原音（`KeepRaw::No` なら None）。
+    pub mic_raw: Option<RawAudio>,
+    pub system_raw: Option<RawAudio>,
+}
+
 /// 録音停止後の音声データ。文字起こし用(16kHz mono)と保存用(原音)を併せ持つ。
 pub struct Recorded {
     /// 文字起こし用に 16kHz mono へ変換済みの音声。
@@ -76,6 +105,8 @@ pub struct Recorded {
     pub raw: Option<Vec<f32>>,
     pub sample_rate: u32,
     pub channels: u16,
+    /// 別トラック録音（dual）のときだけ Some。このとき `mono16k`/`raw` は空（合成音は作らない）。
+    pub dual: Option<DualRecorded>,
 }
 
 /// 1 トラックのセグメント列から、文字起こし用 16k mono と（必要なら）保存用の原音を作る。
@@ -91,6 +122,7 @@ fn render_track(segments: Vec<Segment>, keep: KeepRaw) -> Recorded {
             raw: None,
             sample_rate: sr0,
             channels: ch0,
+            dual: None,
         },
         KeepRaw::Yes => match timeline::into_native(segments) {
             Ok((raw, sample_rate, channels)) => Recorded {
@@ -98,12 +130,14 @@ fn render_track(segments: Vec<Segment>, keep: KeepRaw) -> Recorded {
                 raw: Some(raw),
                 sample_rate,
                 channels,
+                dual: None,
             },
             Err(_) => Recorded {
                 raw: Some(mono16k.clone()),
                 mono16k,
                 sample_rate: WHISPER_SR,
                 channels: 1,
+                dual: None,
             },
         },
     }
@@ -131,8 +165,42 @@ impl Recording {
             tracks.push(cap.finish()?);
         }
         // 単一ソース: 従来どおり原音を保存用に保持（回帰不変・R5）。
-        if tracks.len() == 1 {
+        if self.mode == Mode::Single || tracks.len() == 1 {
             return Ok(render_track(tracks.pop().unwrap_or_default(), keep));
+        }
+        // 別トラック: 合成せず 2 本を返す（ADR-0038 決定1・5）。
+        if self.mode == Mode::Dual {
+            let system = tracks.pop().unwrap_or_default();
+            let mic = tracks.pop().unwrap_or_default();
+            let raw = |r: Recorded| {
+                r.raw.map(|samples| RawAudio {
+                    samples,
+                    sample_rate: r.sample_rate,
+                    channels: r.channels,
+                })
+            };
+            let (mic16k, mic_raw) = {
+                let mut m = render_track(mic, keep);
+                let mono = std::mem::take(&mut m.mono16k);
+                (mono, raw(m))
+            };
+            let (system16k, system_raw) = {
+                let mut s = render_track(system, keep);
+                let mono = std::mem::take(&mut s.mono16k);
+                (mono, raw(s))
+            };
+            return Ok(Recorded {
+                mono16k: Vec::new(),
+                raw: None,
+                sample_rate: WHISPER_SR,
+                channels: 1,
+                dual: Some(DualRecorded {
+                    mic16k,
+                    system16k,
+                    mic_raw,
+                    system_raw,
+                }),
+            });
         }
         // ミックス: 各ソースを同じ時間軸の16k monoへ描画し加算合成（R2）。保存用も合成後の16k mono。
         let mono_parts: Vec<Vec<f32>> = tracks
@@ -149,6 +217,7 @@ impl Recording {
             mono16k,
             sample_rate: WHISPER_SR,
             channels: 1,
+            dual: None,
         })
     }
 }
@@ -159,6 +228,7 @@ impl Recording {
 #[cfg(test)]
 pub(crate) fn test_recording(parts: Vec<(Vec<f32>, u32, u16)>) -> Recording {
     Recording {
+        mode: if parts.len() == 1 { Mode::Single } else { Mode::Mix },
         captures: parts
             .into_iter()
             .enumerate()
@@ -171,6 +241,24 @@ pub(crate) fn test_recording(parts: Vec<(Vec<f32>, u32, u16)>) -> Recording {
                 join: std::thread::spawn(|| {}),
             })
             .collect(),
+        monitor: None,
+    }
+}
+
+/// テスト専用: 別トラック録音（マイク・システム音のセグメント列）を組み立てる。
+#[cfg(test)]
+pub(crate) fn test_recording_dual(mic: Vec<Segment>, system: Vec<Segment>) -> Recording {
+    let cap = |role, segs| Capture {
+        stop: Arc::new(AtomicBool::new(false)),
+        shared: Arc::new(SourceShared::with_timeline(
+            role,
+            crate::capture::timeline::TrackTimeline::from_segments(segs),
+        )),
+        join: std::thread::spawn(|| {}),
+    };
+    Recording {
+        mode: Mode::Dual,
+        captures: vec![cap(Role::Mic, mic), cap(Role::System, system)],
         monitor: None,
     }
 }
@@ -279,10 +367,18 @@ pub fn start(
 ) -> Result<Recording, String> {
     // 同じ録音の全トラックで 1 つの時計を共有する（時間軸を揃える）。
     let clock: Arc<dyn Clock> = Arc::new(RealClock::new());
-    let captures = match kind.as_deref() {
-        Some("loopback") => vec![start_loopback(device, clock.clone())?],
-        Some("mix") => start_mic_and_system(device, clock.clone())?,
-        _ => vec![start_mic(device, clock.clone())?],
+    let (mode, captures) = match kind.as_deref() {
+        Some("loopback") => (Mode::Single, vec![start_loopback(device, clock.clone())?]),
+        Some("mix") => (
+            Mode::Mix,
+            start_mic_and_system(device, clock.clone(), crate::errcode::E_MIXED_UNSUPPORTED)?,
+        ),
+        // 別トラック（ADR-0038）: 取得は mix と同じ 2 ソース。停止時に合成せず 2 本で返す。
+        Some("dual") => (
+            Mode::Dual,
+            start_mic_and_system(device, clock.clone(), crate::errcode::E_DUAL_UNSUPPORTED)?,
+        ),
+        _ => (Mode::Single, vec![start_mic(device, clock.clone())?]),
     };
     let monitor = sink.map(|sink| {
         let stop = Arc::new(AtomicBool::new(false));
@@ -290,13 +386,23 @@ pub fn start(
         let join = monitor::spawn_monitor(sources, stop.clone(), clock, sink);
         (stop, join)
     });
-    Ok(Recording { captures, monitor })
+    Ok(Recording {
+        mode,
+        captures,
+        monitor,
+    })
 }
 
 /// 既定マイク＋指定/既定の出力デバイスを同時に開く（S1.3 Phase1）。片方が失敗したら他方を止める。
-fn start_mic_and_system(device: Option<String>, clock: Arc<dyn Clock>) -> Result<Vec<Capture>, String> {
+/// Windows 以外は `unsupported`（mix / dual で別コード）を返す。
+fn start_mic_and_system(
+    device: Option<String>,
+    clock: Arc<dyn Clock>,
+    unsupported: &'static str,
+) -> Result<Vec<Capture>, String> {
     #[cfg(windows)]
     {
+        let _ = unsupported;
         let mic = start_mic(None, clock.clone())?;
         match start_loopback(device, clock) {
             Ok(sys) => Ok(vec![mic, sys]),
@@ -309,7 +415,7 @@ fn start_mic_and_system(device: Option<String>, clock: Arc<dyn Clock>) -> Result
     #[cfg(not(windows))]
     {
         let _ = (device, clock);
-        Err(crate::errcode::E_MIXED_UNSUPPORTED.into())
+        Err(unsupported.into())
     }
 }
 
@@ -531,6 +637,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn finish_dual_returns_two_aligned_tracks() {
+        // 別トラック（ADR-0038 決定1）: 合成せず 2 本の 16k mono を同じ時間軸（録音開始=0）で返す。
+        use crate::capture::timeline::Segment;
+        let mic = vec![Segment { start_ms: 0.0, sample_rate: 32_000, channels: 2, samples: vec![0.25; 640] }];
+        let sys = vec![Segment { start_ms: 500.0, sample_rate: WHISPER_SR, channels: 1, samples: vec![0.5; 160] }];
+        let rec = test_recording_dual(mic, sys);
+        let out = rec.finish(KeepRaw::Yes).unwrap();
+        let d = out.dual.expect("dual");
+        assert!((d.mic16k.len() as i32 - 160).abs() <= 1);
+        assert_eq!(d.system16k.len(), 8000 + 160, "システム側は 500ms 後ろに置かれる");
+        assert_eq!(d.system16k[100], 0.0);
+        assert_eq!(d.system16k[8050], 0.5);
+        let mic_raw = d.mic_raw.expect("保存用の原音（マイク）");
+        assert_eq!((mic_raw.sample_rate, mic_raw.channels, mic_raw.samples.len()), (32_000, 2, 640));
+        assert!(d.system_raw.is_some());
+        assert!(out.mono16k.is_empty(), "dual は合成音を作らない（メモリ節約）");
+    }
+
+    #[test]
+    fn finish_dual_drops_raw_when_not_kept() {
+        use crate::capture::timeline::Segment;
+        let seg = |v: f32| vec![Segment { start_ms: 0.0, sample_rate: WHISPER_SR, channels: 1, samples: vec![v; 160] }];
+        let out = test_recording_dual(seg(0.1), seg(0.2)).finish(KeepRaw::No).unwrap();
+        let d = out.dual.unwrap();
+        assert!(d.mic_raw.is_none() && d.system_raw.is_none());
+        assert_eq!(d.mic16k.len(), 160);
+    }
+
     /// 実デバイスのスモークテスト（手動・Windows）: 既定マイク＋既定出力のループバックを数秒録り、
     /// ライブ監視が流れ、2 トラックが同じ時間軸で取れることを確かめる。
     /// 実行: `cargo test --lib -- --ignored real_device_smoke --nocapture`（録音中に音を再生すると良い）。
@@ -562,6 +697,31 @@ mod tests {
         assert!((got - secs as f64).abs() < 1.0, "録音長が壁時計に揃う: {got}");
     }
 
+    /// 実デバイスのスモークテスト（手動・Windows）: 別トラック録音で 2 本が同じ時間軸・同じ長さで取れる。
+    /// 実行: `cargo test --lib -- --ignored real_device_smoke_dual --nocapture`。
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "実デバイスが要る（手動）"]
+    fn real_device_smoke_dual() {
+        let secs = std::env::var("QS_SMOKE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(6u64);
+        let rec = start(None, Some("dual".into()), None).expect("start dual");
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        let out = rec.finish(KeepRaw::Yes).expect("finish");
+        let d = out.dual.expect("dual");
+        let peak = |v: &[f32]| v.iter().fold(0f32, |m, s| m.max(s.abs()));
+        let (ml, sl) = (d.mic16k.len() as f64 / 16000.0, d.system16k.len() as f64 / 16000.0);
+        println!(
+            "mic16k={ml:.2}s peak={:.3} raw={:?} | system16k={sl:.2}s peak={:.3} raw={:?}",
+            peak(&d.mic16k),
+            d.mic_raw.as_ref().map(|r| (r.sample_rate, r.channels)),
+            peak(&d.system16k),
+            d.system_raw.as_ref().map(|r| (r.sample_rate, r.channels)),
+        );
+        assert!((ml - secs as f64).abs() < 1.0, "マイクの長さが壁時計に揃う: {ml}");
+        // システム音は末尾の無音でパケットが来ないと短くなりうる（末尾の無音は文字起こしに影響しない）。
+        assert!(sl <= secs as f64 + 1.0);
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn loopback_and_mix_are_unsupported_off_windows() {
@@ -572,6 +732,10 @@ mod tests {
         assert_eq!(
             start(None, Some("mix".into()), None).err().unwrap(),
             crate::errcode::E_MIXED_UNSUPPORTED
+        );
+        assert_eq!(
+            start(None, Some("dual".into()), None).err().unwrap(),
+            crate::errcode::E_DUAL_UNSUPPORTED
         );
     }
 

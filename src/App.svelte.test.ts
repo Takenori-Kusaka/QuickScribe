@@ -185,6 +185,38 @@ describe("App.svelte 録音トグル", () => {
   });
 });
 
+describe("App.svelte 別トラック録音（ADR-0038）", () => {
+  it("停止時に UI 言語の話者ラベルを stop_recording へ渡す", async () => {
+    render(App);
+    const btn = document.querySelector('[data-testid="record-btn"]') as HTMLButtonElement;
+    await fireEvent.click(btn);
+    await fireEvent.click(btn);
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("stop_recording", {
+        timestamps: expect.any(Boolean),
+        labels: { me: "自分", other: "相手", otherPrefix: "相手" },
+      }),
+    );
+  });
+
+  it("本文の [相手N] も話者名リネームの対象になる", async () => {
+    render(App);
+    await waitForListeners();
+    await emitEvent("job-created", {
+      id: 77,
+      createdAtMs: Date.now(),
+      durationSecs: 3,
+      status: "queued",
+    });
+    await emitEvent("job-done", {
+      jobId: 77,
+      text: "[自分] やあ\n[相手1] どうも\n[相手2] こんにちは",
+    });
+    expect(await screen.findByLabelText("相手1 の名前")).toBeInTheDocument();
+    expect(screen.getByLabelText("相手2 の名前")).toBeInTheDocument();
+  });
+});
+
 describe("App.svelte ジャーナル", () => {
   it("ジャーナルを開くと list_entries の結果が表示される", async () => {
     render(App);

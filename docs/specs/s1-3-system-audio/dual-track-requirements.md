@@ -66,6 +66,9 @@
 | D9 | ubiquitous | While dual is selected, the UI shall recommend headphones. | `src/lib/RecordingMonitor.svelte.test.ts` |
 | D10 | ubiquitous | When audio saving is on, dual shall save two files `rec-<ts>-mic.*` and `rec-<ts>-system.*`. | `lib::tests::stop_recording_dual_merges_tracks` |
 | D11 | ubiquitous | The cost hint shall state that dual with cloud STT sends two requests (up to 2× cost). | i18n キー `settings.stt_dual_cost_note`（カタログ整合テスト） |
+| D12 | ubiquitous | `[相手N]` labels shall be offered in the existing speaker-rename UI (same as `[話者N]`). | `src/lib/speakers.test.ts` detectAllSpeakers / `App.svelte.test.ts` 別トラック録音 |
+| D13 | ubiquitous | The labels passed on stop shall be the UI-language strings. | `App.svelte.test.ts` 停止時に UI 言語の話者ラベルを渡す |
+| D14 | ubiquitous | Stopping shall signal all sources before joining, so both tracks end at the same time. | 実機スモーク `record::tests::real_device_smoke_dual`（手動・#[ignore]） |
 
 ## BDD 例
 
