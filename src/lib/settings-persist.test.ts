@@ -60,10 +60,17 @@ describe("readSettings", () => {
     expect(readSettings("en").whisperModel).toBe("base");
   });
 
+  it("撤去済みSTTプロバイダ(ADR-0037)の保存値はローカルへ戻す", () => {
+    for (const p of ["groq", "openai", "deepgram", "azure"]) {
+      localStorage.setItem("sttProvider", p);
+      expect(readSettings("ja").sttProvider).toBe("local");
+    }
+  });
+
   it("offlineMode=true はクラウド設定を無視しローカルへ固定する", () => {
     localStorage.setItem("offlineMode", "true");
     localStorage.setItem("provider", "openai");
-    localStorage.setItem("sttProvider", "groq");
+    localStorage.setItem("sttProvider", "gemini");
     const s = readSettings("ja");
     expect(s.offlineMode).toBe(true);
     expect(s.provider).toBe("ollama");
@@ -121,10 +128,9 @@ describe("writeSettings", () => {
     translateOutput: true,
     outputLang: "es",
     openaiBaseUrl: "http://localhost:4000",
-    sttProvider: "openai",
+    sttProvider: "gemini",
     offlineMode: false,
     sttModel: "m",
-    sttAzureResource: "r",
     whisperModel: "large-v3-turbo",
     customStyles: [],
     awsRegion: "eu-west-1",
@@ -162,7 +168,7 @@ describe("writeSettings", () => {
     expect(s.recordMode).toBe("momentary");
     expect(s.audioFormat).toBe("wav");
     expect(s.outputFormat).toBe("md");
-    expect(s.sttProvider).toBe("openai");
+    expect(s.sttProvider).toBe("gemini");
     expect(s.awsAuthMode).toBe("apikey");
     expect(s.taskbarWidget).toBe(false);
     expect(s.sttDiarize).toBe(true);

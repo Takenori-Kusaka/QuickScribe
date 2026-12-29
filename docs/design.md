@@ -35,7 +35,7 @@ graph TD
   end
 
   subgraph External["外部（オプトイン時のみ）"]
-    CLOUDSTT["クラウドSTT: Groq/OpenAI/Deepgram/Azure"]
+    CLOUDSTT["クラウドSTT: Gemini Transcribe"]
     LLM["整形LLM: Gemini/Anthropic/OpenAI/Ollama/AWS"]
     HF["HuggingFace（whisperモデルDL）"]
     GH["GitHub Releases（自動更新）"]
@@ -82,7 +82,7 @@ sequenceDiagram
 
 | 抽象 | 場所 | 実装 |
 |---|---|---|
-| `TranscriptionEngine` | `stt.rs` | ローカル whisper / OpenAI互換(Groq・OpenAI) / Deepgram / Azure（[ADR-0002](adr/0002-stt-engine-strategy.md) / [ADR-0016](adr/0016-cloud-stt-providers.md)） |
+| `TranscriptionEngine` | `stt.rs` | ローカル whisper / Gemini Transcribe（[ADR-0002](adr/0002-stt-engine-strategy.md) / [ADR-0016](adr/0016-cloud-stt-providers.md) / [ADR-0036](adr/0036-gemini-transcribe-cloud-stt.md) / [ADR-0037](adr/0037-stt-option-curation.md)） |
 | `FormattingEngine` | `refine.rs` | Gemini / Anthropic / OpenAI / Ollama / Bedrock / Claude Platform on AWS（[ADR-0011](adr/0011-aws-providers-bedrock-and-claude-platform.md)） |
 | 録音ソース `SourceKind` | `record.rs` | input(マイク) / loopback(システム音) / mix（[ADR-0013](adr/0013-system-audio-loopback-and-source-unification.md)） |
 | 保管ドメイン | `lib.rs`(書き) / `vault.rs`(読み) | Markdown/テキスト・frontmatter・スキーマ版（[ADR-0017](adr/0017-schema-versioning-and-migration.md)） |

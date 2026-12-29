@@ -14,8 +14,10 @@ describe("clampProvider", () => {
 
 describe("clampSttProvider", () => {
   it("既知はそのまま、未知は local", () => {
-    expect(clampSttProvider("openai")).toBe("openai");
+    expect(clampSttProvider("gemini")).toBe("gemini");
     expect(clampSttProvider("bogus")).toBe("local");
+    // ADR-0037: 撤去済みプロバイダは未知扱い＝ローカル。
+    expect(clampSttProvider("openai")).toBe("local");
   });
 });
 

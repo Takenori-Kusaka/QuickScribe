@@ -14,7 +14,7 @@ QuickScribe（以下「本アプリ」）は、**プライバシーを中核に�
 
 ユーザーが設定で**明示的に選択し、APIキー等を入力した場合に限り**、以下の外部サービスへ対象データが送信されます。
 
-- **クラウド文字起こし（任意）**: Groq / OpenAI / Deepgram / Microsoft Azure。選択時のみ、**録音音声**が当該プロバイダへ送信され文字起こしされます。
+- **クラウド文字起こし（任意）**: Google（Gemini Transcribe）。選択時のみ、**録音音声**が Google へ送信され文字起こしされます。Gemini API の無料枠（課金未設定のプロジェクト）では、送信内容が Google の製品改善や人によるレビューに使われる場合があります。個人的な音声は課金を有効にしたプロジェクトのキーで使ってください。
 - **AIによる整形・用語チェック・横断発見（任意）**: Google Gemini / Anthropic / OpenAI / ローカル Ollama / AWS Bedrock / Claude Platform on AWS。選択時のみ、**文字起こしテキスト等**が当該プロバイダへ送信されます。
 
 これらを使うかはユーザーの選択です。**プライバシーを最優先する場合は、文字起こし・整形ともに「ローカル」をご利用ください**（外部送信は発生しません）。各プロバイダのデータ取り扱いは各社のポリシーに従います（多くは既定でAPIデータを学習利用しない旨を表明しています）。本アプリは設定画面で外部送信を行う旨を明示します。
@@ -38,4 +38,4 @@ QuickScribe（以下「本アプリ」）は、**プライバシーを中核に�
 
 ---
 
-> **Summary (English):** QuickScribe is a local-first voice journal. Recording and local transcription happen on your device; audio is not sent anywhere by default. Cloud transcription (Groq/OpenAI/Deepgram/Azure) and AI refinement (Gemini/Anthropic/OpenAI/Ollama/AWS) are **opt-in only** and send data to the chosen provider solely when you enable them. API keys are stored in your OS secure storage. No analytics or telemetry are collected.
+> **Summary (English):** QuickScribe is a local-first voice journal. Recording and local transcription happen on your device; audio is not sent anywhere by default. Cloud transcription (Google Gemini Transcribe; on the Gemini API free tier, submitted audio may be used to improve Google products) and AI refinement (Gemini/Anthropic/OpenAI/Ollama/AWS) are **opt-in only** and send data to the chosen provider solely when you enable them. API keys are stored in your OS secure storage. No analytics or telemetry are collected.

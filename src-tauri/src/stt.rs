@@ -176,9 +176,10 @@ pub struct ChunkSpec {
     pub own_end_cs: i64,
 }
 
-/// 音声を `chunk_secs` 長・`overlap_secs` 重なりで分割する計画を返す（純粋関数・テスト対象 / #600）。
-/// 各チャンクを個別に whisper へ渡すことで長尺末尾の欠落を防ぐ。担当区間 `[own_start_cs, own_end_cs)`
-/// は隣接チャンクの重なりの中点で境界を引き、overlap 領域の重複出力を決定的に排除する。
+/// 音声を `chunk_secs` 長・`overlap_secs` 以上の重なりで分割する計画を返す（純粋関数・テスト対象 / #600）。
+/// 各チャンクを個別に whisper へ渡すことで長尺末尾の欠落を防ぐ。全チャンクを `chunk_secs` 長に揃えて
+/// 等間隔に置く（短い最終チャンクでの幻覚を防ぐ / #799）。担当区間 `[own_start_cs, own_end_cs)`
+/// は隣接チャンクの実際の重なりの中点で境界を引き、overlap 領域の重複出力を決定的に排除する。
 /// `total` が `chunk_secs` 以下なら単一チャンク＝従来動作（短尺は無回帰）。
 pub fn chunk_plan(total: usize, sr: u32, chunk_secs: f64, overlap_secs: f64) -> Vec<ChunkSpec> {
     if total == 0 {
@@ -190,45 +191,109 @@ pub fn chunk_plan(total: usize, sr: u32, chunk_secs: f64, overlap_secs: f64) -> 
     // (overlap>=chunk)での stride≒1サンプル→チャンク爆発を防ぐ（レビュー指摘）。overlap>50%は無意味。
     let overlap_n = ((overlap_secs.max(0.0) * sr_f).round() as usize).min(chunk_n / 2);
     let stride_n = (chunk_n - overlap_n).max(1);
-    // half_overlap は「実際に stride に使う clamp 後の overlap_n」から導出する（生の overlap_secs から
-    // 導くと overlap>=chunk の病的入力で担当境界が実 overlap 領域外へずれる / レビュー指摘 Finding3）。
-    let half_overlap_cs = ((overlap_n as f64 / sr_f / 2.0) * 100.0).round() as i64;
     let to_cs = |sample: usize| ((sample as f64 / sr_f) * 100.0).round() as i64;
 
-    let mut specs: Vec<ChunkSpec> = Vec::new();
-    let mut start = 0usize;
-    loop {
-        let end = (start + chunk_n).min(total);
-        specs.push(ChunkSpec {
-            start,
-            end,
-            offset_cs: to_cs(start),
+    if total <= chunk_n {
+        return vec![ChunkSpec {
+            start: 0,
+            end: total,
+            offset_cs: 0,
             own_start_cs: 0,
-            own_end_cs: 0,
-        });
-        if end >= total {
-            break;
-        }
-        start += stride_n;
+            own_end_cs: i64::MAX,
+        }];
     }
+    // 必要チャンク数は stride で敷き詰めた場合と同じ。開始位置は [0, total-chunk] に等間隔で配置し、
+    // **全チャンクを chunk 長に揃える**（最終チャンクが数秒だけになると、ほぼ無音の短い入力で whisper が
+    // 幻覚する / #799）。重なりは overlap 以上になる。
+    let span = total - chunk_n;
+    let n = span.div_ceil(stride_n) + 1;
+    let mut specs: Vec<ChunkSpec> = (0..n)
+        .map(|i| {
+            let start = ((span as f64) * (i as f64) / ((n - 1) as f64)).round() as usize;
+            ChunkSpec {
+                start,
+                end: start + chunk_n,
+                offset_cs: to_cs(start),
+                own_start_cs: 0,
+                own_end_cs: 0,
+            }
+        })
+        .collect();
 
-    // 担当区間を埋める: 先頭は0から、以降は自チャンク先頭＋overlap中点。終端は次チャンクの担当開始。
-    let n = specs.len();
+    // 担当区間: 隣接チャンクの実際の重なり [次の先頭, 前の末尾] の中点で切る。先頭は0から、最終は無限大まで。
     for i in 0..n {
-        let own_start = if i == 0 {
+        specs[i].own_start_cs = if i == 0 {
             0
         } else {
-            specs[i].offset_cs + half_overlap_cs
+            (specs[i].offset_cs + to_cs(specs[i - 1].end)) / 2
         };
-        let own_end = if i + 1 < n {
-            specs[i + 1].offset_cs + half_overlap_cs
+        specs[i].own_end_cs = if i + 1 < n {
+            (specs[i + 1].offset_cs + to_cs(specs[i].end)) / 2
         } else {
             i64::MAX
         };
-        specs[i].own_start_cs = own_start;
-        specs[i].own_end_cs = own_end;
     }
     specs
+}
+
+/// セグメントをこのチャンクが出力するか（純粋関数・テスト対象 / #799）。
+/// 判定はセグメントの**中点**の絶対時刻が担当区間 `[own_start, own_end)` に入るかで行う。
+/// whisper はチャンク先頭セグメントの t0 をチャンク先頭(=overlap 内)で返し、それが十数秒続くことがある。
+/// t0 で判定すると overlap 中点より前として捨てられ、前チャンクはその先の音声を持たないため
+/// 「誰も出力しない区間」が毎チャンク生じていた（自発発話で本文約3割の欠落）。中点判定でも担当区間は
+/// 隣接チャンク間で排他なので二重担当はしない。境界の重なり語は `trim_chunk_overlap` で除く。
+pub fn segment_owned(spec: &ChunkSpec, t0_local: i64, t1_local: i64) -> bool {
+    let t1_local = t1_local.max(t0_local);
+    let mid = spec.offset_cs + t0_local + (t1_local - t0_local) / 2;
+    mid >= spec.own_start_cs && mid < spec.own_end_cs
+}
+
+/// 前チャンクの出力末尾と、次チャンク最初の採用セグメントの先頭が同じ音声（overlap）を書き起こして
+/// いる場合、その重複を次セグメントから除く（純粋関数・テスト対象 / #799）。
+/// 前テキスト末尾 `TAIL` 文字と次セグメント先頭 `HEAD` 文字の最長共通部分文字列を取り、
+/// 長さが `MIN_MATCH` 以上かつ前テキスト末尾の近く（`SLACK` 文字以内）で終わるときだけ、
+/// 次セグメントのその一致の終わりまでを捨てる。認識揺れ（句読点・活用の差）があっても切れる。
+pub fn trim_chunk_overlap<'a>(prev: &str, seg: &'a str) -> &'a str {
+    const TAIL: usize = 60;
+    const HEAD: usize = 60;
+    const MIN_MATCH: usize = 4;
+    const SLACK: usize = 8;
+    // 比較は空白を除き ASCII 小文字化して行う（隣接チャンクで「生成AIは」/「生成 ai は」の揺れがある）。
+    let norm = |c: char| c.to_ascii_lowercase();
+    let p: Vec<char> = prev.chars().filter(|c| !c.is_whitespace()).map(norm).collect();
+    let p = &p[p.len().saturating_sub(TAIL)..];
+    // seg 側は元の byte 位置を保持して、切る位置を原文に戻せるようにする。
+    let s: Vec<(usize, char)> = seg
+        .char_indices()
+        .filter(|(_, c)| !c.is_whitespace())
+        .map(|(i, c)| (i + c.len_utf8(), norm(c)))
+        .take(HEAD)
+        .collect();
+    if p.is_empty() || s.is_empty() {
+        return seg;
+    }
+    // 共通部分文字列の DP。採用するのは「前テキスト末尾から SLACK 文字以内で終わる」一致のうち最長のもの
+    // （全体の最長一致が末尾から遠い場合でも、末尾近くの重なりを取り逃がさない）。
+    let (n, m) = (p.len(), s.len());
+    let mut dp = vec![0usize; (n + 1) * (m + 1)];
+    let (mut best, mut best_sj) = (0usize, 0usize);
+    for i in 1..=n {
+        for j in 1..=m {
+            if p[i - 1] == s[j - 1].1 {
+                let v = dp[(i - 1) * (m + 1) + (j - 1)] + 1;
+                dp[i * (m + 1) + j] = v;
+                if i + SLACK >= n && v > best {
+                    best = v;
+                    best_sj = j;
+                }
+            }
+        }
+    }
+    if best >= MIN_MATCH {
+        // 一致の最後の文字の直後（原文の byte 位置）から後ろを残す。
+        return &seg[s[best_sj - 1].0..];
+    }
+    seg
 }
 
 /// whisper.cpp モデルで文字起こしする（進捗0-100%と確定セグメントを逐次通知）。
@@ -303,6 +368,8 @@ where
             }
         };
         let mut text = String::new();
+        // 採用済みセグメント本文の連結（タイムスタンプ/話者ラベルを含まない）。チャンク境界の重複除去用。
+        let mut plain = String::new();
         // 1チャンクのデコード失敗で全体(=他チャンクの成功分)を捨てないための直近エラー保持。
         // 全チャンク失敗で結果が空のときだけ最終的に Err を返す（Ok("")で握り潰さない）。
         let mut last_err: Option<String> = None;
@@ -357,6 +424,8 @@ where
                     continue;
                 }
             };
+            // このチャンクで最初に採用するセグメントだけ、前チャンク末尾との重複を除く(#799)。
+            let mut first_kept = true;
             for i in 0..n_seg {
                 // 稀にチャンク境界の途切れトークンで UTF-8 が壊れ Err になることがある。
                 // その1セグメントだけスキップし、全体の文字起こしは捨てない（堅牢性 / #600）。
@@ -373,16 +442,26 @@ where
                     continue;
                 }
                 let t0_local = state.full_get_segment_t0(i).unwrap_or(0);
+                let t1_local = state.full_get_segment_t1(i).unwrap_or(t0_local);
                 let abs_t0 = spec.offset_cs + t0_local;
-                // overlap 中点で切った担当区間外のセグメントは隣接チャンクが出すのでスキップ。
-                if abs_t0 < spec.own_start_cs || abs_t0 >= spec.own_end_cs {
+                // 担当区間外（中点で判定 / #799）のセグメントは隣接チャンクが出すのでスキップ。
+                if !segment_owned(spec, t0_local, t1_local) {
                     continue;
                 }
+                let seg = if first_kept && idx > 0 {
+                    trim_chunk_overlap(&plain, seg).trim()
+                } else {
+                    seg
+                };
+                first_kept = false;
+                if seg.is_empty() {
+                    continue;
+                }
+                plain.push_str(seg);
                 // 話者ラベル（diarization 有効時のみ / S2.5）。turns 空＝OFF は完全に従来動作（無回帰）。
                 let label = if speaker_turns.is_empty() {
                     String::new()
                 } else {
-                    let t1_local = state.full_get_segment_t1(i).unwrap_or(t0_local);
                     let abs_t1 = spec.offset_cs + t1_local;
                     crate::diarize::assign_speaker(abs_t0, abs_t1, speaker_turns)
                         .map(crate::diarize::speaker_label)
@@ -445,116 +524,6 @@ pub trait TranscriptionEngine {
     ) -> Result<String, String>;
 }
 
-/// 16kHz mono f32 を WAV(PCM16) バイト列へエンコードする（クラウドSTT送信用 / S2.4）。
-/// 全クラウドプロバイダが受け付ける最小形式。16k mono16bit ≈ 1.9MB/分。
-pub fn encode_wav_16k_mono(samples: &[f32]) -> Result<Vec<u8>, String> {
-    use std::io::Cursor;
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: WHISPER_SR,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut cursor = Cursor::new(Vec::<u8>::new());
-    {
-        let mut writer =
-            hound::WavWriter::new(&mut cursor, spec).map_err(|e| crate::errcode::ec(crate::errcode::E_WAV_BUILD, e))?;
-        for &s in samples {
-            let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-            writer
-                .write_sample(v)
-                .map_err(|e| crate::errcode::ec(crate::errcode::E_WAV_WRITE, e))?;
-        }
-        writer.finalize().map_err(|e| crate::errcode::ec(crate::errcode::E_WAV_FINALIZE, e))?;
-    }
-    Ok(cursor.into_inner())
-}
-
-/// multipart/form-data 本文を組み立てる（ureqに組込multipartが無いため最小実装 / S2.4）。
-/// fields=テキスト項目、末尾にファイル項目を1つ付す。戻り値=(Content-Type, body)。
-fn build_multipart(
-    fields: &[(&str, &str)],
-    file_field: &str,
-    filename: &str,
-    file_ct: &str,
-    file_bytes: &[u8],
-) -> (String, Vec<u8>) {
-    let boundary = "----QuickScribeFormBoundary8x2Lq9Zk1Wp0Vn";
-    let mut body = Vec::new();
-    for (k, v) in fields {
-        body.extend_from_slice(
-            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
-                .as_bytes(),
-        );
-    }
-    body.extend_from_slice(
-        format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; filename=\"{filename}\"\r\nContent-Type: {file_ct}\r\n\r\n"
-        )
-        .as_bytes(),
-    );
-    body.extend_from_slice(file_bytes);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    (format!("multipart/form-data; boundary={boundary}"), body)
-}
-
-/// OpenAI互換の文字起こしAPI（Groq / OpenAI / ADR-0016 Phase A）。
-/// `POST {base_url}/audio/transcriptions`・Bearer認証・multipart(file+model)・本文は `.text`。
-/// クラウドは逐次セグメント通知を持たないため進捗は段階的、本文は一括（timestamps は未対応）。
-pub struct OpenAiCompatibleSttEngine {
-    /// 例: https://api.groq.com/openai/v1 / https://api.openai.com/v1
-    pub base_url: String,
-    pub model: String,
-    pub api_key: String,
-}
-
-impl TranscriptionEngine for OpenAiCompatibleSttEngine {
-    fn transcribe(
-        &self,
-        audio: &[f32],
-        lang: Option<&str>,
-        _timestamps: bool,
-        mut on_progress: Box<dyn FnMut(i32) + Send>,
-        mut on_segment: Box<dyn FnMut(String) + Send>,
-    ) -> Result<String, String> {
-        if self.api_key.trim().is_empty() {
-            return Err(crate::errcode::E_CLOUD_STT_NO_KEY.into());
-        }
-        on_progress(5);
-        let wav = encode_wav_16k_mono(audio)?;
-        let url = format!("{}/audio/transcriptions", self.base_url.trim_end_matches('/'));
-        let mut fields: Vec<(&str, &str)> = vec![("model", self.model.as_str())];
-        if let Some(l) = lang {
-            fields.push(("language", l));
-        }
-        fields.push(("response_format", "json"));
-        let (content_type, body) = build_multipart(&fields, "file", "audio.wav", "audio/wav", &wav);
-        on_progress(30);
-        let agent = crate::proxy::build_agent_for_url(&url);
-        let json = read_json_response(
-            agent
-                .post(&url)
-                .config()
-                .http_status_as_error(false)
-                .build()
-                .header("Authorization", &format!("Bearer {}", self.api_key))
-                .header("Content-Type", &content_type)
-                .send(&body[..]),
-        )?;
-        let text = json
-            .get("text")
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        on_progress(100);
-        if !text.is_empty() {
-            on_segment(text.clone());
-        }
-        Ok(text)
-    }
-}
-
 /// ureq3のPOST応答をJSONにし、非2xxは状態と短い詳細でErrにする共通処理。
 /// ureq3 は既定で非2xxを Err(StatusCode) にして本文を捨てるため、呼び出し側は
 /// `.config().http_status_as_error(false).build()` で 4xx/5xx も Ok として渡すこと。
@@ -578,21 +547,132 @@ fn read_json_response(
         .map_err(|e| crate::errcode::ec(crate::errcode::E_CLOUD_STT_PARSE, e))
 }
 
-/// Deepgram 文字起こし（pre-recorded / ADR-0016 Phase B）。
-/// `POST api.deepgram.com/v1/listen?model=..&language=ja`・`Token`認証・生WAV本文。
-/// 既定でモデル学習に使われないが、防御的に `mip_opt_out=true` を付す。
-/// 本文は `results.channels[0].alternatives[0].transcript`。
-pub struct DeepgramSttEngine {
+/// Gemini Transcribe（`gemini-transcribe-1` / ADR-0036 = ADR-0016 Phase C）。
+/// `POST generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`・`x-goog-api-key`認証。
+/// 音声は Ogg Opus(24kbps) を inlineData で同梱（WAV比 ~1/10。inline 上限 100MB で約 6 時間まで一括）。
+/// `mode=VERBATIM` 固定: フィラー・言い淀みを残す（コア価値＝ニュアンス保持 / SMART は削除するため使わない）。
+/// 本文は `candidates[0].content.parts[].audioTranscription.text`（parts は区切り無しで並ぶため改行で連結）。
+pub struct GeminiSttEngine {
     pub model: String,
     pub api_key: String,
 }
 
-impl TranscriptionEngine for DeepgramSttEngine {
+/// inlineData のリクエスト上限（公式: 100MB/リクエスト）。base64 後の本文がこれを超えるなら送らない。
+const GEMINI_INLINE_LIMIT: usize = 100 * 1024 * 1024;
+
+/// 標準 base64（RFC 4648・パディングあり）。依存追加を避けるための最小実装。
+pub(crate) fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// アプリの言語コードを BCP-47 に寄せる。ja は公式設定例どおり ja-JP、他は素通し（素の言語タグも有効）。
+pub(crate) fn gemini_language_code(lang: &str) -> String {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "ja" => "ja-JP".into(),
+        _ => lang.trim().to_string(),
+    }
+}
+
+/// generateContent のリクエスト本文（音声は base64 済みで受け取る）。
+pub(crate) fn gemini_request_body(audio_b64: &str, mime: &str, lang: Option<&str>, timestamps: bool) -> serde_json::Value {
+    let mut cfg = serde_json::json!({ "mode": "VERBATIM" });
+    if let Some(l) = lang.filter(|l| !l.trim().is_empty()) {
+        cfg["languageCodes"] = serde_json::json!([gemini_language_code(l)]);
+    }
+    if timestamps {
+        cfg["wordTimestamp"] = serde_json::json!(true);
+    }
+    serde_json::json!({
+        "contents": [{ "role": "user", "parts": [{ "inlineData": { "mimeType": mime, "data": audio_b64 } }] }],
+        "generationConfig": { "audioTranscriptionConfig": cfg },
+    })
+}
+
+/// "12.340s" 形式のオフセットを秒へ。
+fn parse_offset_secs(s: &str) -> Option<f64> {
+    s.trim().trim_end_matches('s').parse::<f64>().ok()
+}
+
+fn hms(secs: f64) -> String {
+    let t = secs.max(0.0) as u64;
+    format!("[{:02}:{:02}:{:02}]", t / 3600, (t / 60) % 60, t % 60)
+}
+
+/// 応答から本文を組み立てる。timestamps=false: part の text を改行連結。
+/// timestamps=true: 単語タイムスタンプから文末（。？！?!）単位で行を切り、行頭に [HH:MM:SS] を付す
+/// （ローカル whisper の `-t` 出力と同じ体裁）。単語が無い part は text をそのまま 1 行にする。
+pub(crate) fn gemini_response_text(v: &serde_json::Value, timestamps: bool) -> String {
+    let parts = v
+        .pointer("/candidates/0/content/parts")
+        .and_then(|p| p.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    for part in &parts {
+        let at = part.get("audioTranscription");
+        let text = at
+            .and_then(|a| a.get("text"))
+            .or_else(|| part.get("text"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let words = at.and_then(|a| a.get("words")).and_then(|w| w.as_array());
+        match (timestamps, words) {
+            (true, Some(ws)) if !ws.is_empty() => {
+                let mut cur = String::new();
+                let mut start: Option<f64> = None;
+                for w in ws {
+                    let word = w.get("word").and_then(|x| x.as_str()).unwrap_or("");
+                    if word.is_empty() {
+                        continue;
+                    }
+                    if start.is_none() {
+                        start = w.get("startOffset").and_then(|x| x.as_str()).and_then(parse_offset_secs);
+                    }
+                    // 英数字どうしの境界だけ空白を入れる（日本語は詰める）。
+                    if cur.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
+                        && word.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+                    {
+                        cur.push(' ');
+                    }
+                    cur.push_str(word);
+                    if word.ends_with(['。', '？', '！', '?', '!']) {
+                        lines.push(format!("{} {}", hms(start.unwrap_or(0.0)), cur.trim()));
+                        cur.clear();
+                        start = None;
+                    }
+                }
+                if !cur.trim().is_empty() {
+                    lines.push(format!("{} {}", hms(start.unwrap_or(0.0)), cur.trim()));
+                }
+            }
+            _ => {
+                if !text.is_empty() {
+                    lines.push(text);
+                }
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+impl TranscriptionEngine for GeminiSttEngine {
     fn transcribe(
         &self,
         audio: &[f32],
         lang: Option<&str>,
-        _timestamps: bool,
+        timestamps: bool,
         mut on_progress: Box<dyn FnMut(i32) + Send>,
         mut on_segment: Box<dyn FnMut(String) + Send>,
     ) -> Result<String, String> {
@@ -600,15 +680,23 @@ impl TranscriptionEngine for DeepgramSttEngine {
             return Err(crate::errcode::E_CLOUD_STT_NO_KEY.into());
         }
         on_progress(5);
-        let wav = encode_wav_16k_mono(audio)?;
-        let lang = lang.unwrap_or("ja");
+        let opus = crate::audio_save::encode_opus_bytes(audio, 16_000, 1)?;
+        let b64 = base64_encode(&opus);
+        if b64.len() > GEMINI_INLINE_LIMIT {
+            return Err(crate::errcode::ec(
+                crate::errcode::E_CLOUD_STT_TOO_LARGE,
+                format!("{} MB > 100 MB", b64.len() / (1024 * 1024)),
+            ));
+        }
+        let body = gemini_request_body(&b64, "audio/ogg", lang, timestamps);
+        drop(b64);
         let url = format!(
-            "{}/v1/listen?model={}&language={}&smart_format=true&mip_opt_out=true",
-            crate::api_base("https://api.deepgram.com", "QS_TEST_DEEPGRAM_BASE"),
-            self.model,
-            lang
+            "{}/v1beta/models/{}:generateContent",
+            crate::api_base("https://generativelanguage.googleapis.com", "QS_TEST_GEMINI_STT_BASE"),
+            self.model.trim()
         );
         on_progress(30);
+        let payload = serde_json::to_vec(&body).map_err(|e| crate::errcode::ec(crate::errcode::E_CLOUD_STT_PARSE, e))?;
         let agent = crate::proxy::build_agent_for_url(&url);
         let json = read_json_response(
             agent
@@ -616,80 +704,11 @@ impl TranscriptionEngine for DeepgramSttEngine {
                 .config()
                 .http_status_as_error(false)
                 .build()
-                .header("Authorization", &format!("Token {}", self.api_key))
-                .header("Content-Type", "audio/wav")
-                .send(&wav[..]),
+                .header("x-goog-api-key", self.api_key.trim())
+                .header("Content-Type", "application/json")
+                .send(&payload[..]),
         )?;
-        let text = json
-            .pointer("/results/channels/0/alternatives/0/transcript")
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        on_progress(100);
-        if !text.is_empty() {
-            on_segment(text.clone());
-        }
-        Ok(text)
-    }
-}
-
-/// Azure AI Speech Fast Transcription（同期 / ADR-0016 Phase B）。
-/// `POST {resource}.cognitiveservices.azure.com/speechtotext/transcriptions:transcribe`・
-/// `Ocp-Apim-Subscription-Key`認証・multipart(audio＋definition JSON)。本文は `combinedPhrases[0].text`。
-pub struct AzureSttEngine {
-    /// リソース名（例: myres → host myres.cognitiveservices.azure.com）。
-    pub resource: String,
-    pub api_key: String,
-    /// BCP-47 ロケール（例: ja-JP）。
-    pub locale: String,
-}
-
-impl TranscriptionEngine for AzureSttEngine {
-    fn transcribe(
-        &self,
-        audio: &[f32],
-        _lang: Option<&str>,
-        _timestamps: bool,
-        mut on_progress: Box<dyn FnMut(i32) + Send>,
-        mut on_segment: Box<dyn FnMut(String) + Send>,
-    ) -> Result<String, String> {
-        if self.api_key.trim().is_empty() {
-            return Err(crate::errcode::E_CLOUD_STT_NO_KEY.into());
-        }
-        if self.resource.trim().is_empty() {
-            return Err(crate::errcode::E_AZURE_NO_RESOURCE.into());
-        }
-        on_progress(5);
-        let wav = encode_wav_16k_mono(audio)?;
-        let url = format!(
-            "{}/speechtotext/transcriptions:transcribe?api-version=2025-10-15",
-            crate::api_base(
-                &format!("https://{}.cognitiveservices.azure.com", self.resource.trim()),
-                "QS_TEST_AZURE_BASE"
-            )
-        );
-        let definition = format!("{{\"locales\":[\"{}\"]}}", self.locale);
-        let (content_type, body) =
-            build_multipart(&[("definition", &definition)], "audio", "audio.wav", "audio/wav", &wav);
-        on_progress(30);
-        let agent = crate::proxy::build_agent_for_url(&url);
-        let json = read_json_response(
-            agent
-                .post(&url)
-                .config()
-                .http_status_as_error(false)
-                .build()
-                .header("Ocp-Apim-Subscription-Key", self.api_key.trim())
-                .header("Content-Type", &content_type)
-                .send(&body[..]),
-        )?;
-        let text = json
-            .pointer("/combinedPhrases/0/text")
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let text = gemini_response_text(&json, timestamps);
         on_progress(100);
         if !text.is_empty() {
             on_segment(text.clone());
@@ -731,14 +750,12 @@ impl TranscriptionEngine for LocalWhisperEngine {
 
 /// STT解決の設定（S2.3/S2.4）。provider と鍵/モデル、ローカル用モデルパスを束ねる。
 pub struct SttConfig {
-    /// "local"(既定) / "groq" / "openai" / "deepgram" / "azure"。
+    /// "local"(既定) / "gemini"（ADR-0037: 精選後の選択肢）。撤去済みの名前はローカルへフォールバック。
     pub provider: String,
     /// クラウドのモデルID（空ならプロバイダ既定）。
     pub model: String,
     /// クラウドのAPIキー（ローカルでは未使用）。
     pub api_key: String,
-    /// Azure のリソース名（azure のときのみ使用）。
-    pub azure_resource: String,
     /// ローカル whisper のモデルファイルパス。
     pub model_path: std::path::PathBuf,
     /// ローカル whisper をGPUで実行するか（ADR-0027。クラウド/CPUビルドでは未使用）。
@@ -753,20 +770,17 @@ pub struct SttConfig {
 pub enum SttProvider {
     /// ローカル whisper（既定・フォールバック先）。
     Local,
-    Groq,
-    OpenAi,
-    Deepgram,
-    Azure,
+    /// Gemini Transcribe（ADR-0036）。
+    Gemini,
 }
 
 impl SttProvider {
     /// フロントから渡る文字列を解釈する。空/未知/"local"/"whisper" は Local（プライバシー既定）。
     pub fn parse(provider: &str) -> Self {
         match provider.trim().to_ascii_lowercase().as_str() {
-            "groq" => Self::Groq,
-            "openai" => Self::OpenAi,
-            "deepgram" => Self::Deepgram,
-            "azure" => Self::Azure,
+            // ADR-0037: groq/openai/deepgram/azure は撤去（上位互換あり）。保存値が残っていても
+            // ローカルへフォールバックする（端末外送信をしない安全側）。
+            "gemini" => Self::Gemini,
             _ => Self::Local,
         }
     }
@@ -776,14 +790,11 @@ impl SttProvider {
         !matches!(self, Self::Local)
     }
 
-    /// クラウドの既定モデルID（未指定時のフォールバック）。Azure はロケール指定・Local はローカル
-    /// モデルパスを使い、いずれもモデルIDを使わないため空。
+    /// クラウドの既定モデルID（未指定時のフォールバック）。Local はローカルモデルパスを使うため空。
     pub fn default_model(self) -> &'static str {
         match self {
-            Self::Groq => "whisper-large-v3-turbo",
-            Self::OpenAi => "gpt-4o-transcribe",
-            Self::Deepgram => "nova-3",
-            Self::Azure | Self::Local => "",
+            Self::Gemini => "gemini-transcribe-1",
+            Self::Local => "",
         }
     }
 
@@ -798,24 +809,9 @@ impl SttProvider {
             }
         };
         match self {
-            Self::Groq => Box::new(OpenAiCompatibleSttEngine {
-                base_url: "https://api.groq.com/openai/v1".into(),
+            Self::Gemini => Box::new(GeminiSttEngine {
                 model: model(self.default_model()),
                 api_key: cfg.api_key,
-            }),
-            Self::OpenAi => Box::new(OpenAiCompatibleSttEngine {
-                base_url: "https://api.openai.com/v1".into(),
-                model: model(self.default_model()),
-                api_key: cfg.api_key,
-            }),
-            Self::Deepgram => Box::new(DeepgramSttEngine {
-                model: model(self.default_model()),
-                api_key: cfg.api_key,
-            }),
-            Self::Azure => Box::new(AzureSttEngine {
-                resource: cfg.azure_resource,
-                api_key: cfg.api_key,
-                locale: "ja-JP".into(),
             }),
             Self::Local => Box::new(LocalWhisperEngine {
                 model_path: cfg.model_path,
@@ -868,16 +864,18 @@ mod tests {
 
     #[test]
     fn chunk_plan_long_audio_splits_with_stride_and_overlap() {
-        // 60秒 / chunk=24s overlap=2s → stride=22s。開始: 0, 22, 44(→60で終端)。
+        // 60秒 / chunk=24s overlap=2s → 必要数 ceil((60-24)/22)+1=3。開始は等間隔: 0, 18, 36。
+        // 全チャンクが chunk 長(24s)＝最終チャンクも十分な文脈を持つ(#799: 短い末尾チャンクの幻覚防止)。
         let sr = 16000;
         let total = sr as usize * 60;
         let specs = chunk_plan(total, sr, 24.0, 2.0);
-        assert_eq!(specs.len(), 3, "0-24 / 22-46 / 44-60 の3チャンク");
+        assert_eq!(specs.len(), 3, "0-24 / 18-42 / 36-60 の3チャンク");
         assert_eq!(specs[0].start, 0);
-        assert_eq!(specs[1].start, sr as usize * 22);
-        assert_eq!(specs[2].start, sr as usize * 44);
-        // 各チャンクは chunk 長 or 末尾まで。
-        assert_eq!(specs[0].end, sr as usize * 24);
+        assert_eq!(specs[1].start, sr as usize * 18);
+        assert_eq!(specs[2].start, sr as usize * 36);
+        for s in &specs {
+            assert_eq!(s.end - s.start, sr as usize * 24, "全チャンクが chunk 長");
+        }
         assert_eq!(specs[2].end, total, "最終チャンクは末尾まで（末尾を落とさない）");
     }
 
@@ -894,8 +892,8 @@ mod tests {
             );
         }
         assert_eq!(specs.last().unwrap().own_end_cs, i64::MAX);
-        // overlap中点で切れている: chunk1 は offset(22s=2200cs)+overlap/2(100cs)=2300cs から担当。
-        assert_eq!(specs[1].own_start_cs, 2200 + 100);
+        // 実際の重なり [18s, 24s) の中点 21s から chunk1 が担当する。
+        assert_eq!(specs[1].own_start_cs, 2100);
     }
 
     #[test]
@@ -937,13 +935,132 @@ mod tests {
     }
 
     #[test]
-    fn chunk_plan_zero_overlap_boundaries_at_offsets() {
+    fn chunk_plan_boundaries_lie_inside_actual_overlap() {
+        // 担当境界は隣接チャンクの実際の重なり [次の先頭, 前の末尾] の中点にある。
         let sr = 16000;
-        let specs = chunk_plan(sr as usize * 50, sr, 24.0, 0.0);
-        // overlap=0 → stride=24s。担当境界はチャンク先頭時刻に一致。
-        for w in specs.windows(2) {
-            assert_eq!(w[0].own_end_cs, w[1].offset_cs);
+        for (secs, ov) in [(50usize, 0.0), (61, 4.0), (300, 4.0)] {
+            let specs = chunk_plan(sr as usize * secs, sr, 24.0, ov);
+            for w in specs.windows(2) {
+                let next_start_cs = w[1].offset_cs;
+                let prev_end_cs = ((w[0].end as f64 / sr as f64) * 100.0).round() as i64;
+                assert!(next_start_cs <= w[0].own_end_cs && w[0].own_end_cs <= prev_end_cs);
+                assert_eq!(w[0].own_end_cs, (next_start_cs + prev_end_cs) / 2);
+            }
         }
+    }
+
+    #[test]
+    fn chunk_plan_tiny_tail_does_not_create_short_last_chunk() {
+        // 実測(#799): 24.48s の音声で末尾 4.48s だけのチャンクができ、ほぼ無音の短いチャンクで
+        // whisper が「ご視聴ありがとうございました」を幻覚した。最終チャンクも chunk 長を保つ。
+        let sr = 16000;
+        let total = (sr as f64 * 24.48) as usize;
+        let specs = chunk_plan(total, sr, 24.0, 4.0);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[1].end, total);
+        assert_eq!(specs[1].end - specs[1].start, sr as usize * 24, "最終チャンクも 24s");
+    }
+
+    // ─── #799 チャンク先頭セグメントの欠落 ───
+
+    fn spec_at(offset_s: i64, own_start_s: i64, own_end_s: i64) -> ChunkSpec {
+        ChunkSpec {
+            start: 0,
+            end: 0,
+            offset_cs: offset_s * 100,
+            own_start_cs: own_start_s * 100,
+            own_end_cs: own_end_s * 100,
+        }
+    }
+
+    #[test]
+    fn long_first_segment_starting_in_overlap_is_owned() {
+        // 実測(#799): whisper はチャンク先頭セグメントの t0 を 0(=チャンク先頭)で返し、
+        // それが 14 秒続くことがある。t0 で担当判定すると overlap 中点(+2s)より前なので捨てられ、
+        // 前チャンクは +4s までしか音声を持たない＝+4s〜+14s が誰にも出力されず欠落する。
+        let spec = spec_at(120, 122, 142);
+        assert!(segment_owned(&spec, 0, 1400), "120s-134s の長いセグメントは担当");
+    }
+
+    #[test]
+    fn short_segment_inside_leading_overlap_is_not_owned() {
+        // overlap 内に収まる短いセグメントは前チャンクが出すので担当しない（重複防止）。
+        let spec = spec_at(120, 122, 142);
+        assert!(!segment_owned(&spec, 0, 150), "120s-121.5s は前チャンクの担当");
+    }
+
+    #[test]
+    fn segment_crossing_own_end_is_owned_by_midpoint() {
+        let spec = spec_at(120, 122, 142);
+        // 138s-144s: 中点 141s は担当内。
+        assert!(segment_owned(&spec, 1800, 2400));
+        // 141s-145s: 中点 143s は次チャンク担当。
+        assert!(!segment_owned(&spec, 2100, 2500));
+    }
+
+    #[test]
+    fn ownership_is_exclusive_between_adjacent_chunks() {
+        // 同一の絶対区間は隣接チャンクのどちらか一方だけが担当する（二重出力しない）。
+        let specs = chunk_plan(16000 * 120, 16000, CHUNK_SECS, OVERLAP_SECS);
+        let (a, b) = (&specs[0], &specs[1]);
+        for t0_abs in (1500..2600).step_by(50) {
+            for len in [100i64, 400, 1000] {
+                let t1_abs = t0_abs + len;
+                let in_a = segment_owned(a, t0_abs - a.offset_cs, t1_abs - a.offset_cs);
+                let in_b = segment_owned(b, t0_abs - b.offset_cs, t1_abs - b.offset_cs);
+                assert!(!(in_a && in_b), "二重担当: {t0_abs}-{t1_abs}");
+            }
+        }
+    }
+
+    #[test]
+    fn trim_chunk_overlap_removes_repeated_head() {
+        // 隣接チャンクの重なり音声を両方が書き起こした分（前の末尾＝次の先頭）を除く。
+        let prev = "今日はプロジェクトの進め方について考えていました";
+        let seg = "考えていました。で、次はレビューの話です";
+        assert_eq!(trim_chunk_overlap(prev, seg), "。で、次はレビューの話です");
+    }
+
+    #[test]
+    fn trim_chunk_overlap_tolerates_small_recognition_differences() {
+        // 重なり部分の認識が句読点や1文字だけ違っても、末尾近くの一致で切る。
+        let prev = "それでいいかなと思っています。";
+        let seg = "いいかなと思ってます。次に";
+        assert_eq!(trim_chunk_overlap(prev, seg), "ます。次に");
+    }
+
+    #[test]
+    fn trim_chunk_overlap_keeps_text_without_overlap() {
+        let prev = "最初の話題はここまでです";
+        let seg = "全く別の内容が始まります";
+        assert_eq!(trim_chunk_overlap(prev, seg), seg);
+        // 先頭以外の偶然一致（前文の末尾から遠い）は切らない。
+        let prev2 = "これはテストですが、続きがかなり長く続いていきます";
+        let seg2 = "これはテストの続きです";
+        assert_eq!(trim_chunk_overlap(prev2, seg2), seg2);
+    }
+
+    #[test]
+    fn trim_chunk_overlap_ignores_whitespace_and_ascii_case() {
+        // 実測(#799): 同じ音声でも隣接チャンクで「生成AIは」「生成 ai は」、「ようにして きたり」
+        // のように空白・大小文字が揺れる。比較では無視して重なりを検出する。
+        let prev = "いちいち生成相手に言わなくてもいいし逆に生成AIはそのデータを毎日";
+        let seg = "に言わなくてもいいし逆に生成 ai はそのデータを毎回読んでくれる";
+        assert_eq!(trim_chunk_overlap(prev, seg), "回読んでくれる");
+    }
+
+    #[test]
+    fn trim_chunk_overlap_prefers_match_near_prev_end() {
+        // 最長一致が前テキスト末尾から遠く、末尾近くに短い一致がある場合は末尾近くの一致で切る。
+        let prev = "コンパクトにあの決断ができるようにして きたりとかいろんな形で再産性向上";
+        let seg = "あの決断ができるようにしてきたりとかいろんな形で生産性向上っていう";
+        assert_eq!(trim_chunk_overlap(prev, seg), "生産性向上っていう");
+    }
+
+    #[test]
+    fn trim_chunk_overlap_short_match_is_ignored() {
+        // 3文字以下の一致（「です」等）は偶然の可能性が高いので切らない。
+        assert_eq!(trim_chunk_overlap("それはです", "です。次"), "です。次");
     }
 
     /// symphonia デコード経路の実行時検証(#467 symphonia0.6 移行の回帰ガード)。
@@ -984,7 +1101,6 @@ mod tests {
             provider: provider.into(),
             model: String::new(),
             api_key: "k".into(),
-            azure_resource: "res".into(),
             model_path: std::path::PathBuf::from("dummy.bin"),
             use_gpu: false,
             speaker_turns: Vec::new(),
@@ -994,28 +1110,30 @@ mod tests {
     #[test]
     fn engine_for_is_total_and_returns_engine() {
         // どのプロバイダ名でもパニックせずエンジンを返す。
-        for p in ["", "local", "whisper", "groq", "openai", "deepgram", "azure", "unknown"] {
+        for p in ["", "local", "whisper", "gemini", "groq", "openai", "deepgram", "azure", "unknown"] {
             let _engine: Box<dyn TranscriptionEngine> = engine_for(cfg(p));
         }
     }
 
     #[test]
     fn is_cloud_provider_classifies() {
-        assert!(is_cloud_provider("groq"));
-        assert!(is_cloud_provider("openai"));
-        assert!(is_cloud_provider("OpenAI"));
-        assert!(is_cloud_provider("deepgram"));
-        assert!(is_cloud_provider("azure"));
+        assert!(is_cloud_provider("gemini"));
+        assert!(is_cloud_provider("Gemini"));
         assert!(!is_cloud_provider("local"));
         assert!(!is_cloud_provider(""));
+        // ADR-0037: 撤去済みクラウドはローカル扱い（端末外送信しない）。
+        for p in ["groq", "openai", "deepgram", "azure"] {
+            assert!(!is_cloud_provider(p), "{p}");
+        }
     }
 
     #[test]
     fn stt_provider_parses_aliases_and_defaults_local() {
-        assert_eq!(SttProvider::parse("groq"), SttProvider::Groq);
-        assert_eq!(SttProvider::parse("OpenAI"), SttProvider::OpenAi);
-        assert_eq!(SttProvider::parse("deepgram"), SttProvider::Deepgram);
-        assert_eq!(SttProvider::parse("azure"), SttProvider::Azure);
+        assert_eq!(SttProvider::parse("Gemini"), SttProvider::Gemini);
+        // ADR-0037: 撤去済みプロバイダ名は保存値が残っていてもローカルへ。
+        for p in ["groq", "OpenAI", "deepgram", "azure"] {
+            assert_eq!(SttProvider::parse(p), SttProvider::Local, "{p}");
+        }
         // 空/未知/local/whisper はローカル（プライバシー既定）へフォールバック。
         assert_eq!(SttProvider::parse(""), SttProvider::Local);
         assert_eq!(SttProvider::parse("local"), SttProvider::Local);
@@ -1026,32 +1144,13 @@ mod tests {
     #[test]
     fn stt_provider_is_cloud_true_except_local() {
         assert!(!SttProvider::Local.is_cloud());
-        for p in [
-            SttProvider::Groq,
-            SttProvider::OpenAi,
-            SttProvider::Deepgram,
-            SttProvider::Azure,
-        ] {
-            assert!(p.is_cloud());
-        }
+        assert!(SttProvider::Gemini.is_cloud());
     }
 
     #[test]
     fn stt_provider_default_models() {
-        assert_eq!(SttProvider::Groq.default_model(), "whisper-large-v3-turbo");
-        assert_eq!(SttProvider::OpenAi.default_model(), "gpt-4o-transcribe");
-        assert_eq!(SttProvider::Deepgram.default_model(), "nova-3");
-        assert_eq!(SttProvider::Azure.default_model(), "");
+        assert_eq!(SttProvider::Gemini.default_model(), "gemini-transcribe-1");
         assert_eq!(SttProvider::Local.default_model(), "");
-    }
-
-    #[test]
-    fn wav_encode_has_riff_header_and_grows_with_samples() {
-        // WAVは "RIFF"/"WAVE" ヘッダを持ち、44byteヘッダ＋PCM16(2byte/sample)。
-        let wav = encode_wav_16k_mono(&[0.0, 0.5, -0.5, 1.0]).unwrap();
-        assert_eq!(&wav[0..4], b"RIFF");
-        assert_eq!(&wav[8..12], b"WAVE");
-        assert_eq!(wav.len(), 44 + 4 * 2, "44byteヘッダ＋4サンプル×2byte");
     }
 
     #[test]
@@ -1104,158 +1203,59 @@ mod tests {
     }
 
     #[test]
-    fn openai_compatible_engine_http_paths() {
-        // 鍵なしは即エラー。
-        let engine = OpenAiCompatibleSttEngine {
-            base_url: "http://127.0.0.1:9".into(),
-            model: "m".into(),
-            api_key: " ".into(),
-        };
-        let (r, _, _) = run_engine(&engine, &[0.0; 160]);
-        assert_eq!(r.unwrap_err(), crate::errcode::E_CLOUD_STT_NO_KEY);
-        // 成功: multipart POST → {text} 抽出。進捗は 5→30→100、本文はセグメント通知。
+    fn gemini_engine_http_paths() {
+        // 成功: x-goog-api-key 認証・モデル名入りパス・Ogg Opus を inlineData・VERBATIM 指定。
         let (base, seen) = serve(vec![Route::json(
-            "/audio/transcriptions",
+            "gemini-transcribe-1:generateContent",
             200,
-            r#"{"text":" こんにちは "}"#,
-        )]);
-        let engine = OpenAiCompatibleSttEngine {
-            base_url: base.clone(),
-            model: "whisper-x".into(),
-            api_key: "gk".into(),
-        };
-        let (r, progress, segments) = run_engine(&engine, &[0.1; 160]);
-        assert_eq!(r.unwrap(), "こんにちは");
-        assert_eq!(progress, vec![5, 30, 100]);
-        assert_eq!(segments, vec!["こんにちは".to_string()]);
-        let req = seen.lock().unwrap()[0].clone();
-        assert!(req.to_ascii_lowercase().contains("authorization: bearer gk"), "{req}");
-        assert!(req.contains("name=\"model\"") && req.contains("whisper-x"), "モデルをmultipartで送る");
-        assert!(req.contains("name=\"language\"") && req.contains("ja"), "言語を送る");
-        // 非2xxは E_CLOUD_STT_STATUS（本文の先頭を詳細に含む）。
-        let (base2, _) = serve(vec![Route::json("/audio/transcriptions", 401, r#"{"error":"bad key"}"#)]);
-        let engine = OpenAiCompatibleSttEngine {
-            base_url: base2,
-            model: "m".into(),
-            api_key: "k".into(),
-        };
-        let (r, _, _) = run_engine(&engine, &[0.0; 16]);
-        let err = r.unwrap_err();
-        assert!(err.starts_with(crate::errcode::E_CLOUD_STT_STATUS), "{err}");
-        assert!(err.contains("401") && err.contains("bad key"), "{err}");
-        // 200 かつ 非JSONは E_CLOUD_STT_PARSE。
-        let (base3, _) = serve(vec![Route::json("/audio/transcriptions", 200, "not-json")]);
-        let engine = OpenAiCompatibleSttEngine {
-            base_url: base3,
-            model: "m".into(),
-            api_key: "k".into(),
-        };
-        let (r, _, _) = run_engine(&engine, &[0.0; 16]);
-        let err = r.unwrap_err();
-        assert!(err.starts_with(crate::errcode::E_CLOUD_STT_PARSE), "{err}");
-        // 接続不能は E_CLOUD_STT_HTTP。
-        let engine = OpenAiCompatibleSttEngine {
-            base_url: "http://127.0.0.1:9".into(),
-            model: "m".into(),
-            api_key: "k".into(),
-        };
-        let (r, _, _) = run_engine(&engine, &[0.0; 16]);
-        let err = r.unwrap_err();
-        assert!(err.starts_with(crate::errcode::E_CLOUD_STT_HTTP), "{err}");
-    }
-
-    #[test]
-    fn deepgram_engine_http_paths() {
-        let engine = DeepgramSttEngine {
-            model: "nova-3".into(),
-            api_key: "".into(),
-        };
-        let (r, _, _) = run_engine(&engine, &[0.0; 16]);
-        assert_eq!(r.unwrap_err(), crate::errcode::E_CLOUD_STT_NO_KEY);
-        // 成功: Token 認証・生WAV本文・results からの抽出。
-        let (base, seen) = serve(vec![Route::json(
-            "/v1/listen",
-            200,
-            r#"{"results":{"channels":[{"alternatives":[{"transcript":"深層の本文"}]}]}}"#,
+            r#"{"candidates":[{"content":{"parts":[{"audioTranscription":{"text":"えっと、ジェミニの本文"}}]}}]}"#,
         )]);
         {
-            let _g = set_envs(&[("QS_TEST_DEEPGRAM_BASE", &base)]);
-            let engine = DeepgramSttEngine {
-                model: "nova-3".into(),
-                api_key: "dk".into(),
+            let _g = set_envs(&[("QS_TEST_GEMINI_STT_BASE", &base)]);
+            let engine = GeminiSttEngine {
+                model: "gemini-transcribe-1".into(),
+                api_key: "gk".into(),
             };
-            let (r, progress, segments) = run_engine(&engine, &[0.1; 160]);
-            assert_eq!(r.unwrap(), "深層の本文");
+            let (r, progress, segments) = run_engine(&engine, &[0.1; 1600]);
+            assert_eq!(r.unwrap(), "えっと、ジェミニの本文");
             assert_eq!(progress, vec![5, 30, 100]);
-            assert_eq!(segments, vec!["深層の本文".to_string()]);
+            assert_eq!(segments, vec!["えっと、ジェミニの本文".to_string()]);
             let req = seen.lock().unwrap()[0].clone();
-            assert!(req.to_ascii_lowercase().contains("authorization: token dk"), "{req}");
-            assert!(req.contains("mip_opt_out=true"), "学習利用オプトアウトを付す: {req}");
-            assert!(req.contains("language=ja"), "{req}");
+            assert!(req.contains("/v1beta/models/gemini-transcribe-1:generateContent"), "{req}");
+            assert!(req.to_ascii_lowercase().contains("x-goog-api-key: gk"), "{req}");
+            assert!(req.contains("\"mimeType\":\"audio/ogg\""), "Opus で送る: {req}");
+            assert!(req.contains("\"mode\":\"VERBATIM\""), "逐語固定: {req}");
+            assert!(req.contains("ja-JP"), "{req}");
         }
-        // transcript 空は空文字を返しセグメント通知しない。
-        let (base2, _) = serve(vec![Route::json("/v1/listen", 200, r#"{"results":{}}"#)]);
+        // HTTP エラーは状態と短い詳細で surface（R6）。
+        let (base2, _) = serve(vec![Route::json("generateContent", 402, r#"{"error":{"message":"credits depleted"}}"#)]);
         {
-            let _g = set_envs(&[("QS_TEST_DEEPGRAM_BASE", &base2)]);
-            let engine = DeepgramSttEngine {
-                model: "nova-3".into(),
-                api_key: "dk".into(),
+            let _g = set_envs(&[("QS_TEST_GEMINI_STT_BASE", &base2)]);
+            let engine = GeminiSttEngine {
+                model: "gemini-transcribe-1".into(),
+                api_key: "gk".into(),
             };
-            let (r, _, segments) = run_engine(&engine, &[0.0; 16]);
-            assert_eq!(r.unwrap(), "");
+            let (r, _, segments) = run_engine(&engine, &[0.1; 1600]);
+            let e = r.unwrap_err();
+            assert!(e.contains("402") && e.contains("credits depleted"), "{e}");
             assert!(segments.is_empty());
         }
     }
 
+    /// 実 API での疎通（手動）。`QS_GEMINI_LIVE_KEY` と `QS_GEMINI_LIVE_AUDIO` を与えたときだけ走る。
     #[test]
-    fn azure_engine_http_paths() {
-        let engine = AzureSttEngine {
-            resource: "res".into(),
-            api_key: "".into(),
-            locale: "ja-JP".into(),
+    #[ignore = "実キーと音声が必要（手動検証用）"]
+    fn gemini_engine_live() {
+        let (Ok(key), Ok(audio)) = (std::env::var("QS_GEMINI_LIVE_KEY"), std::env::var("QS_GEMINI_LIVE_AUDIO")) else {
+            return;
         };
-        let (r, _, _) = run_engine(&engine, &[0.0; 16]);
-        assert_eq!(r.unwrap_err(), crate::errcode::E_CLOUD_STT_NO_KEY);
-        // リソース名なしは安定コード。
-        let engine = AzureSttEngine {
-            resource: " ".into(),
-            api_key: "ak".into(),
-            locale: "ja-JP".into(),
-        };
-        let (r, _, _) = run_engine(&engine, &[0.0; 16]);
-        assert_eq!(r.unwrap_err(), crate::errcode::E_AZURE_NO_RESOURCE);
-        // 成功: Ocp-Apim-Subscription-Key 認証・definition(locale) を multipart で送る。
-        let (base, seen) = serve(vec![Route::json(
-            "transcriptions:transcribe",
-            200,
-            r#"{"combinedPhrases":[{"text":"アジュールの本文"}]}"#,
-        )]);
-        {
-            let _g = set_envs(&[("QS_TEST_AZURE_BASE", &base)]);
-            let engine = AzureSttEngine {
-                resource: "myres".into(),
-                api_key: "ak".into(),
-                locale: "ja-JP".into(),
-            };
-            let (r, progress, segments) = run_engine(&engine, &[0.1; 160]);
-            assert_eq!(r.unwrap(), "アジュールの本文");
-            assert_eq!(progress, vec![5, 30, 100]);
-            assert_eq!(segments, vec!["アジュールの本文".to_string()]);
-            let req = seen.lock().unwrap()[0].clone();
-            assert!(req.to_ascii_lowercase().contains("ocp-apim-subscription-key: ak"), "{req}");
-            assert!(req.contains("ja-JP"), "locale を definition で送る: {req}");
-        }
-    }
-
-    #[test]
-    fn build_multipart_layout() {
-        let (ct, body) = build_multipart(&[("model", "m1")], "file", "audio.wav", "audio/wav", b"AB");
-        assert!(ct.starts_with("multipart/form-data; boundary="));
-        let s = String::from_utf8_lossy(&body);
-        assert!(s.contains("name=\"model\"") && s.contains("m1"));
-        assert!(s.contains("filename=\"audio.wav\"") && s.contains("Content-Type: audio/wav"));
-        assert!(s.contains("AB"));
-        assert!(s.trim_end().ends_with("--"), "終端バウンダリで閉じる");
+        let samples = decode_to_16k_mono(Path::new(&audio)).unwrap();
+        let engine = GeminiSttEngine { model: "gemini-transcribe-1".into(), api_key: key };
+        let t = engine
+            .transcribe(&samples, Some("ja"), std::env::var("QS_TIMESTAMPS").is_ok(), Box::new(|_| {}), Box::new(|_| {}))
+            .unwrap();
+        eprintln!("{t}");
+        assert!(!t.trim().is_empty());
     }
 
     #[test]
@@ -1288,5 +1288,78 @@ mod tests {
         // 48k→16k で約1/3（プリスキップ等の誤差は許容）。
         assert!((6000..10000).contains(&out.len()), "想定外の長さ: {}", out.len());
         assert!(out.iter().any(|&s| s.abs() > 0.05), "無音でない");
+    }
+
+    // ─── Gemini Transcribe（ADR-0036） ───
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(&[0xfb, 0xff]), "+/8=");
+    }
+
+    #[test]
+    fn gemini_provider_parse_default_model_and_cloud() {
+        assert_eq!(SttProvider::parse("gemini"), SttProvider::Gemini);
+        assert!(SttProvider::Gemini.is_cloud());
+        assert_eq!(SttProvider::Gemini.default_model(), "gemini-transcribe-1");
+    }
+
+    #[test]
+    fn gemini_request_is_verbatim_with_bcp47_language() {
+        let b = gemini_request_body("QUJD", "audio/ogg", Some("ja"), false);
+        assert_eq!(b.pointer("/contents/0/parts/0/inlineData/mimeType").unwrap(), "audio/ogg");
+        assert_eq!(b.pointer("/contents/0/parts/0/inlineData/data").unwrap(), "QUJD");
+        let cfg = b.pointer("/generationConfig/audioTranscriptionConfig").unwrap();
+        // フィラー保持のため逐語固定（SMART は言い淀みを削除する）。
+        assert_eq!(cfg["mode"], "VERBATIM");
+        assert_eq!(cfg["languageCodes"], serde_json::json!(["ja-JP"]));
+        assert!(cfg.get("wordTimestamp").is_none());
+    }
+
+    #[test]
+    fn gemini_request_auto_language_and_timestamps() {
+        let b = gemini_request_body("", "audio/ogg", None, true);
+        let cfg = b.pointer("/generationConfig/audioTranscriptionConfig").unwrap();
+        assert!(cfg.get("languageCodes").is_none(), "未指定は自動判定");
+        assert_eq!(cfg["wordTimestamp"], true);
+        assert_eq!(gemini_language_code("en"), "en");
+    }
+
+    #[test]
+    fn gemini_response_joins_parts_with_newline() {
+        let v = serde_json::json!({"candidates":[{"content":{"parts":[
+            {"text":"えっと、今日は","audioTranscription":{"text":"えっと、今日は"}},
+            {"audioTranscription":{"text":"晴れでした。"}}
+        ]}}]});
+        assert_eq!(gemini_response_text(&v, false), "えっと、今日は\n晴れでした。");
+        assert_eq!(gemini_response_text(&serde_json::json!({}), false), "");
+    }
+
+    #[test]
+    fn gemini_response_timestamps_split_by_sentence() {
+        let v = serde_json::json!({"candidates":[{"content":{"parts":[
+            {"audioTranscription":{"text":"はい。SaaS API です。","words":[
+                {"word":"は","startOffset":"1.5s"},{"word":"い。","startOffset":"1.7s"},
+                {"word":"SaaS","startOffset":"65.0s"},{"word":"API","startOffset":"65.4s"},
+                {"word":"です。","startOffset":"65.9s"}
+            ]}}
+        ]}}]});
+        assert_eq!(
+            gemini_response_text(&v, true),
+            "[00:00:01] はい。\n[00:01:05] SaaS APIです。"
+        );
+    }
+
+    #[test]
+    fn gemini_without_key_errors_before_sending() {
+        let e = GeminiSttEngine { model: "gemini-transcribe-1".into(), api_key: " ".into() }
+            .transcribe(&[0.0; 1600], Some("ja"), false, Box::new(|_| {}), Box::new(|_| {}))
+            .unwrap_err();
+        assert_eq!(e, crate::errcode::E_CLOUD_STT_NO_KEY);
     }
 }

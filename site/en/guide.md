@@ -32,7 +32,7 @@ Just assign QuickScribe's hotkey to a mouse side button, foot switch, Stream Dec
 
 ## 5. Settings
 
-- **Transcription engine**: local whisper (`base` / `kotoba-whisper` [Japanese-specialized], etc.) or cloud (Groq, OpenAI, Deepgram, Azure).
+- **Transcription engine**: local whisper (`large-v3-turbo` for Japanese) or cloud (Google Gemini Transcribe: high accuracy, keeps fillers). Settings show estimates for each option: whether audio leaves the device, accuracy, and cost per audio hour.
 - **Refinement provider**: Gemini / Anthropic / OpenAI / local Ollama / AWS Bedrock / Claude Platform on AWS. **Keys are stored in your OS secure storage.**
 - Output format (txt / Markdown), hotkeys, launch at login, and more.
 

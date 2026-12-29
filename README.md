@@ -69,7 +69,7 @@ QuickScribe は**プライバシーを中核に設計**されています。
 
 - 録音・ローカル文字起こし（whisper.cpp / kotoba-whisper）・整形前処理はすべて端末内で行われ、**音声は既定で外部へ送信されません**。
 - **解析・トラッキング・テレメトリは行いません**。
-- クラウド文字起こし（Groq/OpenAI/Deepgram/Azure）・AI整形（Gemini/Anthropic/OpenAI/Ollama/AWS）は**明示的にオプトインした場合のみ**、対象データを選択したプロバイダへ送信します。
+- クラウド文字起こし（Google Gemini Transcribe）・AI整形（Gemini/Anthropic/OpenAI/Ollama/AWS）は**明示的にオプトインした場合のみ**、対象データを選択したプロバイダへ送信します。
 - APIキーは **OSのセキュアストレージ**（Credential Manager / Keychain / Secret Service）に保存します。
 
 全文は **[プライバシーポリシー](https://takenori-kusaka.github.io/QuickScribe/privacy)** を参照。

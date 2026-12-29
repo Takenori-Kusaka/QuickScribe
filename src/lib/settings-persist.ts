@@ -39,7 +39,6 @@ export interface AppSettings {
   sttDiarize: boolean;
   offlineMode: boolean;
   sttModel: string;
-  sttAzureResource: string;
   whisperModel: string;
   customStyles: CustomStyle[];
   awsRegion: string;
@@ -124,7 +123,6 @@ export function readSettings(localeDefault: string): AppSettings {
     sttDiarize,
     offlineMode,
     sttModel: ls.getItem("sttModel") || "",
-    sttAzureResource: ls.getItem("sttAzureResource") || "",
     // ローカルwhisperの既定: 日本語UIは large-v3-turbo、他は汎用 base（ADR-0025・実測に基づく見直し）。
     // かつて既定だった kotoba は末尾欠落＋自発発話で崩壊しカタログからも撤去済み（ADR-0029）。
     // モデルは非同梱・初回自動DL（tip_model_download で明示）。保存済みは優先。
@@ -179,7 +177,6 @@ export function writeSettings(s: AppSettings): void {
   ls.setItem("sttUseGpu", String(s.sttUseGpu));
   ls.setItem("sttDiarize", String(s.sttDiarize));
   ls.setItem("sttModel", s.sttModel);
-  ls.setItem("sttAzureResource", s.sttAzureResource);
   ls.setItem("whisperModel", s.whisperModel);
   ls.setItem("awsRegion", s.awsRegion);
   ls.setItem("awsWorkspaceId", s.awsWorkspaceId);

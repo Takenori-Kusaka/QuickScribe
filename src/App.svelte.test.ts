@@ -3,7 +3,7 @@
 // 主要フロー(録音トグル/ジャーナル/メモ整形/設定操作)を @testing-library/svelte で駆動し、
 // App.svelte の実効カバレッジを上げる。Tauri の各APIはモック(invoke はコマンド別に返す)。
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/svelte";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/svelte";
 
 // i18n は import 時に起動ロケールを解決する。App の import より前に locale=ja と
 // provider=ollama(鍵不要=整形が通る)を固定する(hoistedは全importより先に走る)。
@@ -492,7 +492,7 @@ describe("App.svelte AWSプロバイダ", () => {
     expect(await screen.findByPlaceholderText("us-east-1")).toBeInTheDocument();
   });
 
-  it("STTをクラウド(OpenAI)にするとAPIキー欄が現れる", async () => {
+  it("STTをクラウド(Gemini)にするとAPIキー欄が現れる", async () => {
     render(App);
     await fireEvent.click(await screen.findByRole("button", { name: "設定" }));
     await gotoTab("文字起こし");
@@ -501,7 +501,7 @@ describe("App.svelte AWSプロバイダ", () => {
     const sttSelect = combos.find((c) => c.value === "local")!;
     expect(sttSelect).toBeTruthy();
     const before = document.querySelectorAll('input[type="password"]').length;
-    await fireEvent.change(sttSelect, { target: { value: "openai" } });
+    await fireEvent.change(sttSelect, { target: { value: "gemini" } });
     // クラウドSTTの鍵入力(password)が増える。
     const after = document.querySelectorAll('input[type="password"]').length;
     expect(after).toBeGreaterThan(before);
@@ -563,15 +563,49 @@ describe("App.svelte 音声保存設定", () => {
     expect(screen.queryByLabelText("音声形式")).not.toBeInTheDocument();
   });
 
-  it("STTをAzureにすると Azure リソース欄が現れる", async () => {
+  it("STTをGeminiにすると鍵欄と無料枠の警告が現れ、5軸の比較表が出る（ADR-0036/0037）", async () => {
     render(App);
     await fireEvent.click(await screen.findByRole("button", { name: "設定" }));
     await gotoTab("文字起こし");
+    // 5軸の比較表（ローカル/Gemini の2行）。
+    const table = await screen.findByRole("table", { name: "文字起こし方式の比較（目安）" });
+    expect(table.querySelectorAll("tbody tr").length).toBe(2);
+    expect(table.textContent).toContain("費用/音声1時間");
     const combos = screen.getAllByRole("combobox") as HTMLSelectElement[];
     const sttSelect = combos.find((c) => c.value === "local")!;
-    await fireEvent.change(sttSelect, { target: { value: "azure" } });
-    // Azure 固有の追加フィールドが現れる(password鍵 + azureリソース)。
+    // 撤去済みプロバイダは選択肢に無い。
+    const values = Array.from(sttSelect.options).map((o) => o.value);
+    expect(values).toEqual(["local", "gemini"]);
+    await fireEvent.change(sttSelect, { target: { value: "gemini" } });
     expect(document.querySelectorAll('input[type="password"]').length).toBeGreaterThan(0);
+    expect(await screen.findByText(/課金未設定/)).toBeInTheDocument();
+  });
+
+  it("撤去済みSTTプロバイダを保存していたら一度だけ通知しローカルへ戻す（ADR-0037）", async () => {
+    localStorage.setItem("sttProvider", "deepgram");
+    render(App);
+    expect(await screen.findByText(/deepgram による文字起こしは提供を終了/)).toBeInTheDocument();
+    expect(localStorage.getItem("sttProvider")).toBe("local");
+  });
+
+  it("撤去通知は閉じられ、撤去済みプロバイダの鍵は一度だけ削除される（ADR-0037）", async () => {
+    localStorage.setItem("sttProvider", "azure");
+    render(App);
+    const msg = await screen.findByText(/azure による文字起こしは提供を終了/);
+    const banner = msg.closest("div")!;
+    await fireEvent.click(within(banner as HTMLElement).getByRole("button", { name: "閉じる" }));
+    expect(screen.queryByText(/azure による文字起こしは提供を終了/)).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("set_secret", { key: "sttKey:groq", value: "" }),
+    );
+    expect(localStorage.getItem("sttRemovedKeysPurged")).toBe("1");
+  });
+
+  it("鍵の削除は済んでいれば再実行しない（ADR-0037）", async () => {
+    localStorage.setItem("sttRemovedKeysPurged", "1");
+    render(App);
+    await screen.findByRole("button", { name: "設定" });
+    expect(invokeMock).not.toHaveBeenCalledWith("set_secret", { key: "sttKey:groq", value: "" });
   });
 });
 
@@ -767,7 +801,7 @@ describe("App.svelte GPUバックエンド表示(ADR-0028)", () => {
     expect(cb.checked).toBe(true);
   });
 
-  it("撤去済みモデル(kotoba)を選択中の既存ユーザーはモデル選択が base へ正規化される(ADR-0029)", async () => {
+  it("撤去済みモデル(kotoba)を選択中の既存ユーザーは、日本語では turbo へ正規化され turbo だけが表示される(ADR-0029/0037)", async () => {
     // 旧設定で kotoba を保存していた状態を再現。カタログには kotoba が無い。
     localStorage.setItem("whisperModel", "kotoba");
     invokeMock.mockImplementation(async (cmd: string) => {
@@ -786,10 +820,12 @@ describe("App.svelte GPUバックエンド表示(ADR-0028)", () => {
       const s = (screen.getAllByRole("combobox") as HTMLSelectElement[]).find((el) =>
         Array.from(el.options).some((o) => o.value === "large-v3-turbo"),
       );
-      if (!s || s.value !== "base") throw new Error("not normalized yet");
+      if (!s || s.value !== "large-v3-turbo") throw new Error("not normalized yet");
       return s;
     });
-    expect(modelSelect.value).toBe("base");
+    expect(modelSelect.value).toBe("large-v3-turbo");
+    // ADR-0037: 日本語では turbo のみ（base は表示しない）。
+    expect(Array.from(modelSelect.options).map((o) => o.value)).toEqual(["large-v3-turbo"]);
   });
 });
 

@@ -61,8 +61,16 @@ pub fn save_opus(
     dir: &Path,
     file_stem: &str,
 ) -> Result<PathBuf, String> {
-    use std::io::Write;
+    let bytes = encode_opus_bytes(interleaved, sample_rate, channels)?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{file_stem}.opus"));
+    std::fs::write(&path, bytes).map_err(|e| crate::errcode::ec(crate::errcode::E_OPUS_EXPORT, e))?;
+    Ok(path)
+}
 
+/// 音声を Ogg Opus(mono / 24kbps VBR / VOIP) のバイト列へエンコードする。
+/// ファイル保存(`save_opus`)とクラウドSTTへの小容量送信(ADR-0036: Gemini)で共用する。
+pub fn encode_opus_bytes(interleaved: &[f32], sample_rate: u32, channels: u16) -> Result<Vec<u8>, String> {
     const FRAME: usize = 960; // 20ms @ 48kHz mono
     const PRE_SKIP: u16 = 312; // libopusの代表的な先読み(48kHz)。多少ずれても再生は可能。
     const SERIAL: u32 = 0x5175_6953; // 任意のストリームシリアル
@@ -77,62 +85,57 @@ pub fn save_opus(
     enc.set_bitrate(opus::Bitrate::Bits(24_000))
         .map_err(|e| e.to_string())?;
 
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let path = dir.join(format!("{file_stem}.opus"));
-    let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
-    let mut writer = ogg::PacketWriter::new(std::io::BufWriter::new(file));
+    let mut buf: Vec<u8> = Vec::new();
+    {
+        let mut writer = ogg::PacketWriter::new(&mut buf);
 
-    // OpusHead (RFC 7845)。
-    let mut head = Vec::with_capacity(19);
-    head.extend_from_slice(b"OpusHead");
-    head.push(1); // version
-    head.push(1); // channel count (mono)
-    head.extend_from_slice(&PRE_SKIP.to_le_bytes());
-    head.extend_from_slice(&sample_rate.to_le_bytes()); // 入力サンプルレート(情報)
-    head.extend_from_slice(&0i16.to_le_bytes()); // output gain
-    head.push(0); // mapping family 0
-    writer
-        .write_packet(head, SERIAL, ogg::PacketWriteEndInfo::EndPage, 0)
-        .map_err(|e| crate::errcode::ec(crate::errcode::E_OPUS_HEAD, e))?;
-
-    // OpusTags。
-    let vendor = b"QuickScribe";
-    let mut tags = Vec::new();
-    tags.extend_from_slice(b"OpusTags");
-    tags.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
-    tags.extend_from_slice(vendor);
-    tags.extend_from_slice(&0u32.to_le_bytes()); // user comment count
-    writer
-        .write_packet(tags, SERIAL, ogg::PacketWriteEndInfo::EndPage, 0)
-        .map_err(|e| crate::errcode::ec(crate::errcode::E_OPUS_TAGS, e))?;
-
-    // 音声パケット（20msフレーム）。最後のフレームはゼロ詰め。
-    let total_frames = pcm.len().div_ceil(FRAME);
-    let mut out = vec![0u8; 4000];
-    for i in 0..total_frames {
-        let start = i * FRAME;
-        let end = (start + FRAME).min(pcm.len());
-        let mut frame = [0f32; FRAME];
-        frame[..end - start].copy_from_slice(&pcm[start..end]);
-        let n = enc
-            .encode_float(&frame, &mut out)
-            .map_err(|e| crate::errcode::ec(crate::errcode::E_OPUS_ENCODE, e))?;
-        let granule = (i as u64 + 1) * FRAME as u64 + PRE_SKIP as u64;
-        let info = if i + 1 == total_frames {
-            ogg::PacketWriteEndInfo::EndStream
-        } else {
-            ogg::PacketWriteEndInfo::NormalPacket
-        };
+        // OpusHead (RFC 7845)。
+        let mut head = Vec::with_capacity(19);
+        head.extend_from_slice(b"OpusHead");
+        head.push(1); // version
+        head.push(1); // channel count (mono)
+        head.extend_from_slice(&PRE_SKIP.to_le_bytes());
+        head.extend_from_slice(&sample_rate.to_le_bytes()); // 入力サンプルレート(情報)
+        head.extend_from_slice(&0i16.to_le_bytes()); // output gain
+        head.push(0); // mapping family 0
         writer
-            .write_packet(out[..n].to_vec(), SERIAL, info, granule)
-            .map_err(|e| crate::errcode::ec(crate::errcode::E_OPUS_PACKET, e))?;
-    }
+            .write_packet(head, SERIAL, ogg::PacketWriteEndInfo::EndPage, 0)
+            .map_err(|e| crate::errcode::ec(crate::errcode::E_OPUS_HEAD, e))?;
 
-    writer
-        .into_inner()
-        .flush()
-        .map_err(|e| crate::errcode::ec(crate::errcode::E_OPUS_EXPORT, e))?;
-    Ok(path)
+        // OpusTags。
+        let vendor = b"QuickScribe";
+        let mut tags = Vec::new();
+        tags.extend_from_slice(b"OpusTags");
+        tags.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        tags.extend_from_slice(vendor);
+        tags.extend_from_slice(&0u32.to_le_bytes()); // user comment count
+        writer
+            .write_packet(tags, SERIAL, ogg::PacketWriteEndInfo::EndPage, 0)
+            .map_err(|e| crate::errcode::ec(crate::errcode::E_OPUS_TAGS, e))?;
+
+        // 音声パケット（20msフレーム）。最後のフレームはゼロ詰め。
+        let total_frames = pcm.len().div_ceil(FRAME);
+        let mut out = vec![0u8; 4000];
+        for i in 0..total_frames {
+            let start = i * FRAME;
+            let end = (start + FRAME).min(pcm.len());
+            let mut frame = [0f32; FRAME];
+            frame[..end - start].copy_from_slice(&pcm[start..end]);
+            let n = enc
+                .encode_float(&frame, &mut out)
+                .map_err(|e| crate::errcode::ec(crate::errcode::E_OPUS_ENCODE, e))?;
+            let granule = (i as u64 + 1) * FRAME as u64 + PRE_SKIP as u64;
+            let info = if i + 1 == total_frames {
+                ogg::PacketWriteEndInfo::EndStream
+            } else {
+                ogg::PacketWriteEndInfo::NormalPacket
+            };
+            writer
+                .write_packet(out[..n].to_vec(), SERIAL, info, granule)
+                .map_err(|e| crate::errcode::ec(crate::errcode::E_OPUS_PACKET, e))?;
+        }
+    }
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -181,6 +184,21 @@ mod tests {
         assert_eq!(spec.channels, 1);
         assert_eq!(spec.sample_rate, 8_000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_opus_bytes_starts_with_ogg_and_is_compact() {
+        // 10秒 16kHz mono → 24kbps 目安で ~30KB 程度（WAV 320KB より十分小さい）。
+        let samples: Vec<f32> = (0..160_000).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+        let bytes = encode_opus_bytes(&samples, 16_000, 1).unwrap();
+        assert_eq!(&bytes[..4], b"OggS", "Ogg コンテナで始まる");
+        assert!(bytes.windows(8).any(|w| w == b"OpusHead"));
+        assert!(bytes.len() < 80_000, "24kbps 相当に収まる: {}", bytes.len());
+    }
+
+    #[test]
+    fn encode_opus_bytes_rejects_empty_audio() {
+        assert_eq!(encode_opus_bytes(&[], 16_000, 1).unwrap_err(), crate::errcode::E_EMPTY_AUDIO);
     }
 
     #[test]

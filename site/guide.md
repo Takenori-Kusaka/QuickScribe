@@ -32,7 +32,7 @@
 
 ## 5. 設定
 
-- **文字起こしエンジン**: ローカル whisper（`base` / `kotoba-whisper`〔日本語特化〕など選択可）/ クラウド（Groq・OpenAI・Deepgram・Azure）。
+- **文字起こしエンジン**: ローカル whisper（日本語は `large-v3-turbo`）/ クラウド（Google Gemini Transcribe・高精度・フィラー保持）。設定画面に各方式の端末外送信・精度・音声1時間あたり費用の目安を表示します。
 - **整形プロバイダ**: Gemini / Anthropic / OpenAI / ローカル Ollama / AWS Bedrock / Claude Platform on AWS。**鍵はOSのセキュアストレージに保管**。
 - 出力形式（txt / Markdown）、ホットキー、自動起動 など。
 
