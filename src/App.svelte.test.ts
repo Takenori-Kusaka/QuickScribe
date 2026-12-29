@@ -168,6 +168,21 @@ describe("App.svelte 録音トグル", () => {
     await fireEvent.click(btn);
     expect(invokeMock).toHaveBeenCalledWith("start_recording", expect.anything());
   });
+
+  it("録音中は rec-monitor の監視値（メーター・デバイス名）を表示し、停止で消す（ADR-0038）", async () => {
+    render(App);
+    await waitForListeners();
+    const btn = document.querySelector('[data-testid="record-btn"]') as HTMLButtonElement;
+    await fireEvent.click(btn);
+    expect(await screen.findByTestId("rec-monitor")).toBeInTheDocument();
+    await emitEvent("rec-monitor", {
+      sources: [{ role: "mic", device: "テストマイク", status: "silent", rmsDb: -80, peakDb: -75 }],
+    });
+    expect(await screen.findByText("テストマイク")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("信号がありません");
+    await fireEvent.click(btn);
+    await waitFor(() => expect(screen.queryByTestId("rec-monitor")).not.toBeInTheDocument());
+  });
 });
 
 describe("App.svelte ジャーナル", () => {

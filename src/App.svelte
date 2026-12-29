@@ -34,6 +34,8 @@
   import { LOCALE_STORAGE_KEY } from "./lib/i18n";
   import { statusText } from "./lib/status";
   import * as jobsLib from "./lib/jobs";
+  import RecordingMonitor from "./lib/RecordingMonitor.svelte";
+  import type { MonitorSnapshot, SourceMonitor } from "./lib/rec-monitor";
   import {
     type Provider,
     type SttProvider,
@@ -57,6 +59,8 @@
   } from "./lib/constants";
 
   let recording = $state(false);
+  // 録音中のライブ監視（ADR-0038）: ソースごとのレベル・デバイス名・状態。録音外は空。
+  let monitorSources = $state<SourceMonitor[]>([]);
   let error = $state<string | null>(null);
   let startedAt = $state<number | null>(null);
   let status = $state<string>("");
@@ -938,6 +942,7 @@
     error = null;
     if (!recording) {
       try {
+        monitorSources = [];
         await invoke("start_recording", {
           device: inputDevice || null,
           kind: inputDeviceKind || null,
@@ -955,6 +960,7 @@
     } else {
       recording = false;
       startedAt = null;
+      monitorSources = [];
       // タスクバーの録音中バッジを解除。
       void invoke("set_recording_overlay", { recording: false });
       // 文字起こしはバックグラウンドのジョブキューで走る（録音はすぐ再開できる＝非同期）。
@@ -1095,6 +1101,10 @@
       if (recording) void toggle();
     });
     // status は Rust から安定コード(S_XXX)で届く → カタログでローカライズ(#462)。
+    // 録音中のライブ監視（ADR-0038）。停止後に遅れて届いた分は捨てる。
+    const unMonitor = listen<MonitorSnapshot>("rec-monitor", (e) => {
+      if (recording) monitorSources = e.payload.sources;
+    });
     const unStatus = listen<string>("status", (e) => {
       status = statusText(e.payload, $_);
       // ダウンロード進捗（数値）があれば directProgress にも即座に反映
@@ -1166,6 +1176,7 @@
       unRelease.then((f) => f());
       unStartRec.then((f) => f());
       unStopRec.then((f) => f());
+      unMonitor.then((f) => f());
       unStatus.then((f) => f());
       unProgress.then((f) => f());
       unJobCreated.then((f) => f());
@@ -1349,6 +1360,10 @@
         {$_("main.from_memo")}
       </button>
     </div>
+
+    {#if recording}
+      <RecordingMonitor sources={monitorSources} dual={inputDeviceKind === "dual"} />
+    {/if}
 
     <p class="hint">
       {$_("main.formats_hint", {

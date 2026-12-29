@@ -493,5 +493,19 @@
     "no_speech": "无语音",
     "show_all": "显示其余 {n} 个",
     "collapse": "收起"
+  },
+  "monitor": {
+    "title": "录音输入",
+    "waiting": "正在检查输入…",
+    "role_mic": "麦克风",
+    "role_system": "系统声音",
+    "status_ok": "正常",
+    "status_silent": "无信号",
+    "status_reconnecting": "正在重新连接",
+    "status_lost": "已丢失",
+    "warn_silent": "{source}：没有信号。请检查静音和所选设备。",
+    "warn_reconnecting": "{source}：设备已切换，正在重新连接…（录音仍在继续）",
+    "warn_lost": "{source}：找不到设备。请检查连接（恢复后会自动继续录音）。",
+    "headphones_hint": "建议使用耳机。使用扬声器时，对方的声音也会进入你的麦克风（重复内容会自动去除，但并不完美）。"
   }
 }

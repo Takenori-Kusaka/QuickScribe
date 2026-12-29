@@ -493,5 +493,19 @@
     "no_speech": "発話なし",
     "show_all": "他 {n} 件を表示",
     "collapse": "折りたたむ"
+  },
+  "monitor": {
+    "title": "録音の入力",
+    "waiting": "入力を確認しています…",
+    "role_mic": "マイク",
+    "role_system": "システム音",
+    "status_ok": "OK",
+    "status_silent": "信号なし",
+    "status_reconnecting": "再接続中",
+    "status_lost": "見失い",
+    "warn_silent": "{source}: 信号がありません。ミュートや選んだデバイスを確認してください。",
+    "warn_reconnecting": "{source}: デバイスが切り替わったため再接続しています…（録音は続いています）",
+    "warn_lost": "{source}: デバイスが見つかりません。接続を確認してください（戻れば自動で再開します）。",
+    "headphones_hint": "ヘッドホンの利用をおすすめします。スピーカーだと相手の声がマイクにも入ります（重複は自動で取り除きますが完全ではありません）。"
   }
 }

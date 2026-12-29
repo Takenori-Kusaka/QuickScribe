@@ -493,5 +493,19 @@
     "no_speech": "No speech",
     "show_all": "Show {n} more",
     "collapse": "Collapse"
+  },
+  "monitor": {
+    "title": "Recording input",
+    "waiting": "Checking input…",
+    "role_mic": "Microphone",
+    "role_system": "System audio",
+    "status_ok": "OK",
+    "status_silent": "No signal",
+    "status_reconnecting": "Reconnecting",
+    "status_lost": "Lost",
+    "warn_silent": "{source}: no signal. Check mute and the selected device.",
+    "warn_reconnecting": "{source}: the device changed, reconnecting… (recording continues)",
+    "warn_lost": "{source}: device not found. Check the connection (recording resumes automatically when it is back).",
+    "headphones_hint": "Headphones are recommended. With speakers, the other person's voice also reaches your microphone (duplicates are removed automatically, but not perfectly)."
   }
 }

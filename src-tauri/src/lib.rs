@@ -11,6 +11,8 @@ pub mod aws_sign;
 // 安定エラーコード（#462 i18n Phase2）。ユーザー向けエラーの SSOT。
 pub mod errcode;
 pub mod model;
+// 録音キャプチャ基盤（タイムライン・再接続・ライブ監視 / ADR-0038）。
+pub mod capture;
 pub mod record;
 pub mod refine;
 pub mod stt;
@@ -985,8 +987,10 @@ fn stt_backend() -> SttBackendInfo {
 /// kind="loopback" なら出力デバイスのシステム音、それ以外はマイク入力。
 /// device は入力=デバイス名 / ループバック=レンダーデバイスID（無ければ既定にフォールバック）。
 /// E2E(QUICKSCRIBE_E2E=1)時は実マイク無しでもUIトグルを成立させるため何もしない。
+/// 録音中は約100msごとに `rec-monitor` イベントで各ソースのレベル・デバイス名・状態を送る（ADR-0038）。
 #[tauri::command]
-fn start_recording(
+fn start_recording<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: tauri::State<'_, record::RecorderState>,
     device: Option<String>,
     kind: Option<String>,
@@ -1001,7 +1005,10 @@ fn start_recording(
     if cur.is_some() {
         return Err(errcode::E_ALREADY_RECORDING.into());
     }
-    *cur = Some(record::start(device, kind)?);
+    let sink: capture::monitor::MonitorSink = std::sync::Arc::new(move |snap| {
+        let _ = app.emit("rec-monitor", snap);
+    });
+    *cur = Some(record::start(device, kind, Some(sink))?);
     Ok(())
 }
 
@@ -1772,7 +1779,7 @@ mod tests {
     fn start_stop_recording_e2e_mode_short_circuits() {
         let app = mock_app();
         let _g = set_envs(&[("QUICKSCRIBE_E2E", "1")]);
-        assert!(start_recording(app.state(), None, None).is_ok());
+        assert!(start_recording(app.handle().clone(), app.state(), None, None).is_ok());
         assert!(tauri::async_runtime::block_on(stop_recording(
             app.handle().clone(),
             app.state(),
@@ -1788,7 +1795,7 @@ mod tests {
         // 録音中の状態を偽キャプチャで再現 → 二重開始は安定コードで拒否。
         *app.state::<record::RecorderState>().current.lock().unwrap() =
             Some(record::test_recording(vec![(vec![0.0; 16], 16000, 1)]));
-        let err = start_recording(app.state(), None, None).unwrap_err();
+        let err = start_recording(app.handle().clone(), app.state(), None, None).unwrap_err();
         assert_eq!(err, errcode::E_ALREADY_RECORDING);
     }
 

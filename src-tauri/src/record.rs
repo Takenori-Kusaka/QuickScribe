@@ -1,43 +1,56 @@
-// マイク録音(AudioCaptureService の実装 / S1.1)。
-// cpal で既定の入力デバイスから録音し、停止時に 16kHz mono f32 へ変換して
-// whisper(stt) へ渡す。cpal::Stream は Send でないため、キャプチャ専用スレッド内で
-// 構築・駆動し、収集バッファ(Arc<Mutex<Vec<f32>>>)と停止フラグを共有する。
+// 録音(AudioCaptureService の実装 / S1.1・S1.3・ADR-0038)。
+// 各ソース（マイク=cpal / システム音=Windows wasapi ループバック）を専用スレッドでキャプチャし
+// （capture::device の共通ループ）、壁時計基準のタイムラインへ置く。故障（デバイスの切替・抜き差し）
+// では開き直して録音を続ける。録音中は capture::monitor が 100ms ごとにレベル・状態を通知する。
+// 停止時に各トラックを 16kHz mono へ変換して whisper(stt) へ渡す。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::HostTrait;
 
+use crate::capture::device::{self, Clock, RealClock, Role, SourceShared, StreamOpener};
+use crate::capture::monitor::{self, MonitorSink};
+use crate::capture::timeline::{self, Segment};
 use crate::stt::{resample_linear, WHISPER_SR};
 
-/// 単一ソースのキャプチャ（停止フラグ・収集バッファ・キャプチャスレッド・入力仕様）。
+/// 単一ソースのキャプチャ（停止フラグ・共有状態・キャプチャスレッド）。
 struct Capture {
     stop: Arc<AtomicBool>,
-    samples: Arc<Mutex<Vec<f32>>>,
-    sample_rate: u32,
-    channels: u16,
+    shared: Arc<SourceShared>,
     join: JoinHandle<()>,
 }
 
 impl Capture {
-    /// 停止してスレッドをjoinし、文字起こし用 16kHz mono を返す（収集生データも返す）。
-    fn finish(self) -> Result<(Vec<f32>, u32, u16), String> {
+    /// 停止してスレッドを join し、タイムラインのセグメント列を返す。
+    fn finish(self) -> Result<Vec<Segment>, String> {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.join.join();
-        let raw = self
-            .samples
-            .lock()
-            .map_err(|_| crate::errcode::E_REC_BUFFER.to_string())?
-            .clone();
-        Ok((raw, self.sample_rate, self.channels))
+        let tl = std::mem::take(
+            &mut *self
+                .shared
+                .timeline
+                .lock()
+                .map_err(|_| crate::errcode::E_REC_BUFFER.to_string())?,
+        );
+        Ok(tl.finish())
+    }
+
+    /// 開始失敗時の後始末（既に開いた他ソースを止める）。
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn abort(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.join.join();
     }
 }
 
 /// 録音中のハンドル。1ソース（マイク/ループバック）または複数ソース（ミックス）を保持する。
 pub struct Recording {
     captures: Vec<Capture>,
+    /// ライブ監視スレッド（停止フラグ・スレッド）。監視先が無い（テスト等）なら None。
+    monitor: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
 }
 
 /// Tauri 管理状態。録音は単一インスタンスのみ保持する。
@@ -65,34 +78,64 @@ pub struct Recorded {
     pub channels: u16,
 }
 
-impl Recording {
-    /// 録音を停止し、文字起こし用(16kHz mono)と保存用(原音)の音声を返す。
-    /// 複数ソース（ミックス）の場合は各々を16k monoへ変換してから加算合成する（S1.3 Phase1）。
-    /// `keep` が `KeepRaw::No` なら保存用の原音は返さず、この関数を抜けた時点で解放する。
-    pub fn finish(self, keep: KeepRaw) -> Result<Recorded, String> {
-        let mut parts: Vec<(Vec<f32>, u32, u16)> = Vec::new();
-        for cap in self.captures {
-            parts.push(cap.finish()?);
-        }
-        // 単一ソース: 従来どおり原音を保存用に保持（回帰不変・R5）。
-        if parts.len() == 1 {
-            let (raw, sample_rate, channels) = parts.pop().unwrap();
-            let mono16k = to_mono_16k(&raw, sample_rate, channels);
-            return Ok(Recorded {
+/// 1 トラックのセグメント列から、文字起こし用 16k mono と（必要なら）保存用の原音を作る。
+/// 原音は形式が 1 種類ならその形式（隙間は無音）、再接続で形式が混在したら 16k mono（ADR-0038 決定5）。
+fn render_track(segments: Vec<Segment>, keep: KeepRaw) -> Recorded {
+    let mono16k = timeline::render_mono_16k(&segments);
+    let (sr0, ch0) = segments
+        .first()
+        .map_or((WHISPER_SR, 1), |s| (s.sample_rate, s.channels));
+    match keep {
+        KeepRaw::No => Recorded {
+            mono16k,
+            raw: None,
+            sample_rate: sr0,
+            channels: ch0,
+        },
+        KeepRaw::Yes => match timeline::into_native(segments) {
+            Ok((raw, sample_rate, channels)) => Recorded {
                 mono16k,
-                raw: match keep {
-                    KeepRaw::Yes => Some(raw),
-                    KeepRaw::No => None,
-                },
+                raw: Some(raw),
                 sample_rate,
                 channels,
-            });
+            },
+            Err(_) => Recorded {
+                raw: Some(mono16k.clone()),
+                mono16k,
+                sample_rate: WHISPER_SR,
+                channels: 1,
+            },
+        },
+    }
+}
+
+impl Recording {
+    fn stop_monitor(&mut self) {
+        if let Some((stop, join)) = self.monitor.take() {
+            stop.store(true, Ordering::Relaxed);
+            let _ = join.join();
         }
-        // ミックス: 各ソースを16k monoへ変換し加算合成（R2）。保存用も合成後の16k mono。
-        let mono_parts: Vec<Vec<f32>> = parts
+    }
+
+    /// 録音を停止し、文字起こし用(16kHz mono)と保存用(原音)の音声を返す。
+    /// 複数ソース（ミックス）の場合は各々を同じ時間軸の16k monoへ変換してから加算合成する（S1.3 Phase1）。
+    /// `keep` が `KeepRaw::No` なら保存用の原音は返さず、この関数を抜けた時点で解放する。
+    pub fn finish(mut self, keep: KeepRaw) -> Result<Recorded, String> {
+        self.stop_monitor();
+        let mut tracks: Vec<Vec<Segment>> = Vec::new();
+        for cap in std::mem::take(&mut self.captures) {
+            tracks.push(cap.finish()?);
+        }
+        // 単一ソース: 従来どおり原音を保存用に保持（回帰不変・R5）。
+        if tracks.len() == 1 {
+            return Ok(render_track(tracks.pop().unwrap_or_default(), keep));
+        }
+        // ミックス: 各ソースを同じ時間軸の16k monoへ描画し加算合成（R2）。保存用も合成後の16k mono。
+        let mono_parts: Vec<Vec<f32>> = tracks
             .iter()
-            .map(|(raw, sr, ch)| to_mono_16k(raw, *sr, *ch))
+            .map(|segs| timeline::render_mono_16k(segs))
             .collect();
+        drop(tracks);
         let mono16k = mix_16k(&mono_parts);
         Ok(Recorded {
             raw: match keep {
@@ -107,20 +150,24 @@ impl Recording {
 }
 
 /// テスト専用: 偽キャプチャから Recording を組み立てる（実デバイス不要で finish/停止経路を検証）。
+/// 各要素は開始 0ms の 1 セグメント。先頭=マイク、2 番目以降=システム音。
 /// cfg(test) 限定のため公開挙動は不変。
 #[cfg(test)]
 pub(crate) fn test_recording(parts: Vec<(Vec<f32>, u32, u16)>) -> Recording {
     Recording {
         captures: parts
             .into_iter()
-            .map(|(data, sample_rate, channels)| Capture {
+            .enumerate()
+            .map(|(i, (data, sample_rate, channels))| Capture {
                 stop: Arc::new(AtomicBool::new(false)),
-                samples: Arc::new(Mutex::new(data)),
-                sample_rate,
-                channels,
+                shared: Arc::new(SourceShared::with_timeline(
+                    if i == 0 { Role::Mic } else { Role::System },
+                    crate::capture::timeline::TrackTimeline::from_samples(data, sample_rate, channels),
+                )),
                 join: std::thread::spawn(|| {}),
             })
             .collect(),
+        monitor: None,
     }
 }
 
@@ -190,7 +237,7 @@ fn list_loopback_sources() -> Vec<AudioSource> {
             Ok(e) => e,
             Err(_) => return out,
         };
-        let collection = match enumerator.get_device_collection(&Direction::Render) {
+        let collection = match enumerator.get_device_collection(Direction::Render) {
             Ok(c) => c,
             Err(_) => return out,
         };
@@ -219,311 +266,116 @@ fn list_loopback_sources() -> Vec<AudioSource> {
 
 /// 録音を開始する。kind により録音ソースを切り替える:
 /// "loopback"=出力デバイスのループバック(Windows) / "mix"=既定マイク＋システム音 同時取得(Windows) /
-/// それ以外=マイク入力。device は入力=デバイス名 / ループバック=レンダーデバイスID。
-pub fn start(device: Option<String>, kind: Option<String>) -> Result<Recording, String> {
-    match kind.as_deref() {
-        Some("loopback") => {
-            #[cfg(windows)]
-            {
-                Ok(Recording {
-                    captures: vec![start_loopback(device)?],
-                })
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = device;
-                Err(crate::errcode::E_LOOPBACK_UNSUPPORTED.into())
+/// それ以外=マイク入力。device は入力=デバイス名 / ループバック=レンダーデバイスID（空=OS既定に追従）。
+/// `sink` があれば録音中のライブ監視（レベル・デバイス名・状態）を約100msごとに送る（ADR-0038）。
+pub fn start(
+    device: Option<String>,
+    kind: Option<String>,
+    sink: Option<MonitorSink>,
+) -> Result<Recording, String> {
+    // 同じ録音の全トラックで 1 つの時計を共有する（時間軸を揃える）。
+    let clock: Arc<dyn Clock> = Arc::new(RealClock::new());
+    let captures = match kind.as_deref() {
+        Some("loopback") => vec![start_loopback(device, clock.clone())?],
+        Some("mix") => start_mic_and_system(device, clock.clone())?,
+        _ => vec![start_mic(device, clock.clone())?],
+    };
+    let monitor = sink.map(|sink| {
+        let stop = Arc::new(AtomicBool::new(false));
+        let sources = captures.iter().map(|c| c.shared.clone()).collect();
+        let join = monitor::spawn_monitor(sources, stop.clone(), clock, sink);
+        (stop, join)
+    });
+    Ok(Recording { captures, monitor })
+}
+
+/// 既定マイク＋指定/既定の出力デバイスを同時に開く（S1.3 Phase1）。片方が失敗したら他方を止める。
+fn start_mic_and_system(device: Option<String>, clock: Arc<dyn Clock>) -> Result<Vec<Capture>, String> {
+    #[cfg(windows)]
+    {
+        let mic = start_mic(None, clock.clone())?;
+        match start_loopback(device, clock) {
+            Ok(sys) => Ok(vec![mic, sys]),
+            Err(e) => {
+                mic.abort();
+                Err(e)
             }
         }
-        Some("mix") => {
-            #[cfg(windows)]
-            {
-                // 既定マイク＋指定/既定の出力デバイスを同時取得（S1.3 Phase1）。
-                let mic = start_input(None)?;
-                let sys = start_loopback(device)?;
-                Ok(Recording {
-                    captures: vec![mic, sys],
-                })
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = device;
-                Err(crate::errcode::E_MIXED_UNSUPPORTED.into())
-            }
-        }
-        _ => Ok(Recording {
-            captures: vec![start_input(device)?],
-        }),
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (device, clock);
+        Err(crate::errcode::E_MIXED_UNSUPPORTED.into())
     }
 }
 
 /// マイク入力のキャプチャを開始する。device_name 指定時はその入力デバイス(無ければ既定にフォールバック)。
-fn start_input(device_name: Option<String>) -> Result<Capture, String> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let samples = Arc::new(Mutex::new(Vec::<f32>::new()));
-
-    // 入力仕様(sample_rate/channels)はキャプチャスレッドからチャネルで親へ返す。
-    let (cfg_tx, cfg_rx) = mpsc::channel::<Result<(u32, u16), String>>();
-    let stop_t = stop.clone();
-    let samples_t = samples.clone();
-
-    let join = std::thread::spawn(move || {
-        let host = cpal::default_host();
-        // 指定デバイスを名前で探す。未指定/見つからない場合は既定にフォールバック(実行時切替)。
-        let picked = device_name
-            .filter(|n| !n.trim().is_empty())
-            .and_then(|name| {
-                host.input_devices()
-                    .ok()
-                    .and_then(|mut it| it.find(|d| d.to_string() == name))
-            })
-            .or_else(|| host.default_input_device());
-        let device = match picked {
-            Some(d) => d,
-            None => {
-                let _ = cfg_tx.send(Err(crate::errcode::E_NO_INPUT_DEVICE.into()));
-                return;
-            }
-        };
-        let config = match device.default_input_config() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = cfg_tx.send(Err(crate::errcode::ec(crate::errcode::E_INPUT_CONFIG, e)));
-                return;
-            }
-        };
-        // cpal0.18: SampleRate は u32 のエイリアスになり .0 は不要。
-        let sample_rate = config.sample_rate();
-        let channels = config.channels();
-        let sample_format = config.sample_format();
-        let stream_config: cpal::StreamConfig = config.into();
-
-        let buf = samples_t.clone();
-        let err_fn = |e| eprintln!("録音ストリームエラー: {e}");
-
-        // 入力フォーマット別に [-1.0, 1.0] の f32 へ正規化して収集する。
-        let stream_res = match sample_format {
-            cpal::SampleFormat::F32 => device.build_input_stream(
-                stream_config,
-                move |data: &[f32], _: &_| {
-                    if let Ok(mut b) = buf.lock() {
-                        b.extend_from_slice(data);
-                    }
-                },
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::I16 => device.build_input_stream(
-                stream_config,
-                move |data: &[i16], _: &_| {
-                    if let Ok(mut b) = buf.lock() {
-                        b.extend(data.iter().map(|&s| s as f32 / i16::MAX as f32));
-                    }
-                },
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::U16 => device.build_input_stream(
-                stream_config,
-                move |data: &[u16], _: &_| {
-                    if let Ok(mut b) = buf.lock() {
-                        b.extend(
-                            data.iter()
-                                .map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0),
-                        );
-                    }
-                },
-                err_fn,
-                None,
-            ),
-            fmt => {
-                let _ = cfg_tx.send(Err(crate::errcode::ec(crate::errcode::E_UNSUPPORTED_FORMAT, format!("{fmt:?}"))));
-                return;
-            }
-        };
-
-        let stream = match stream_res {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = cfg_tx.send(Err(crate::errcode::ec(crate::errcode::E_STREAM_BUILD, e)));
-                return;
-            }
-        };
-        if let Err(e) = stream.play() {
-            let _ = cfg_tx.send(Err(crate::errcode::ec(crate::errcode::E_REC_START, e)));
-            return;
-        }
-
-        // 設定の通知に成功 → 停止フラグが立つまでストリームを生かす。
-        let _ = cfg_tx.send(Ok((sample_rate, channels)));
-        while !stop_t.load(Ordering::Relaxed) {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        drop(stream);
-    });
-
-    match cfg_rx.recv() {
-        Ok(Ok((sample_rate, channels))) => Ok(Capture {
-            stop,
-            samples,
-            sample_rate,
-            channels,
-            join,
-        }),
-        Ok(Err(e)) => {
-            let _ = join.join();
-            Err(e)
-        }
-        Err(_) => Err(crate::errcode::E_REC_THREAD_INIT.into()),
-    }
+/// マイクは無音でもデータが来続けるため、来なくなったら止まったとみなして開き直す（ADR-0038 決定4）。
+fn start_mic(device_name: Option<String>, clock: Arc<dyn Clock>) -> Result<Capture, String> {
+    spawn_capture(
+        Role::Mic,
+        crate::capture::cpal_input::CpalInputOpener { device_name },
+        clock,
+        Some(device::INPUT_STALL_MS),
+        crate::errcode::E_REC_THREAD_INIT,
+    )
 }
 
 /// Windows: 選択した出力デバイスをループバック録音する(S1.3 / ADR-0013)。
-/// レンダーデバイス + Direction::Capture で wasapi が AUDCLNT_STREAMFLAGS_LOOPBACK を設定する。
-/// 無音時はパケットが来ないため、wait_for_event をタイムアウト付きにして stop を監視する。
-#[cfg(windows)]
-fn start_loopback(device_id: Option<String>) -> Result<Capture, String> {
-    use std::collections::VecDeque;
-    use wasapi::{Direction, DeviceEnumerator, StreamMode};
+/// 無音時はパケットが来ないのが正常なので停止判定はしない（生存確認はストリーム側で行う）。
+fn start_loopback(device_id: Option<String>, clock: Arc<dyn Clock>) -> Result<Capture, String> {
+    #[cfg(windows)]
+    {
+        spawn_capture(
+            Role::System,
+            crate::capture::loopback::LoopbackOpener { device_id },
+            clock,
+            None,
+            crate::errcode::E_LOOPBACK_THREAD_INIT,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (device_id, clock);
+        Err(crate::errcode::E_LOOPBACK_UNSUPPORTED.into())
+    }
+}
 
+/// キャプチャスレッドを起動する。最初のオープンの成否を待って返す（失敗は従来どおり録音開始エラー）。
+/// 以後の故障は capture::device::run_capture_loop が開き直す。
+fn spawn_capture<O: StreamOpener + Send + 'static>(
+    role: Role,
+    mut opener: O,
+    clock: Arc<dyn Clock>,
+    stall_ms: Option<f64>,
+    thread_init_err: &'static str,
+) -> Result<Capture, String> {
     let stop = Arc::new(AtomicBool::new(false));
-    let samples = Arc::new(Mutex::new(Vec::<f32>::new()));
-    let (cfg_tx, cfg_rx) = mpsc::channel::<Result<(u32, u16), String>>();
+    let shared = Arc::new(SourceShared::new(role));
+    let (tx, rx) = mpsc::channel::<Result<(), String>>();
     let stop_t = stop.clone();
-    let samples_t = samples.clone();
-
+    let shared_t = shared.clone();
     let join = std::thread::spawn(move || {
-        if let Err(e) = wasapi::initialize_mta().ok() {
-            let _ = cfg_tx.send(Err(crate::errcode::ec(crate::errcode::E_COM_INIT, e)));
-            return;
+        let first = match opener.open() {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = tx.send(Err(e));
+                return;
+            }
+        };
+        if let Ok(mut m) = shared_t.meter.lock() {
+            m.device = first.device_name();
         }
-        let enumerator = match DeviceEnumerator::new() {
-            Ok(e) => e,
-            Err(e) => {
-                let _ = cfg_tx.send(Err(crate::errcode::ec(crate::errcode::E_AUDIO_ENUM, e)));
-                return;
-            }
-        };
-        // 指定IDのレンダーデバイス、無ければ既定の出力にフォールバック。
-        let device = match device_id.filter(|s| !s.trim().is_empty()) {
-            Some(id) => enumerator
-                .get_device(&id)
-                .or_else(|_| enumerator.get_default_device(&Direction::Render)),
-            None => enumerator.get_default_device(&Direction::Render),
-        };
-        let device = match device {
-            Ok(d) => d,
-            Err(e) => {
-                let _ = cfg_tx.send(Err(crate::errcode::ec(crate::errcode::E_OUTPUT_DEVICE, e)));
-                return;
-            }
-        };
-        let mut audio_client = match device.get_iaudioclient() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = cfg_tx.send(Err(crate::errcode::ec(crate::errcode::E_AUDIO_CLIENT, e)));
-                return;
-            }
-        };
-        let format = match audio_client.get_mixformat() {
-            Ok(f) => f,
-            Err(e) => {
-                let _ = cfg_tx.send(Err(crate::errcode::ec(crate::errcode::E_MIX_FORMAT, e)));
-                return;
-            }
-        };
-        let sample_rate = format.get_samplespersec();
-        let channels = format.get_nchannels();
-        let bits = format.get_bitspersample();
-        let (def_time, _min_time) = match audio_client.get_device_period() {
-            Ok(t) => t,
-            Err(e) => {
-                let _ = cfg_tx.send(Err(crate::errcode::ec(crate::errcode::E_DEVICE_PERIOD, e)));
-                return;
-            }
-        };
-        // レンダーデバイスを Capture 方向で初期化 → ループバック。共有モード必須。
-        let mode = StreamMode::EventsShared {
-            autoconvert: true,
-            buffer_duration_hns: def_time,
-        };
-        if let Err(e) = audio_client.initialize_client(&format, &Direction::Capture, &mode) {
-            let _ = cfg_tx.send(Err(crate::errcode::ec(crate::errcode::E_LOOPBACK_INIT, e)));
-            return;
-        }
-        let h_event = match audio_client.set_get_eventhandle() {
-            Ok(h) => h,
-            Err(e) => {
-                let _ = cfg_tx.send(Err(crate::errcode::ec(crate::errcode::E_EVENT_HANDLE, e)));
-                return;
-            }
-        };
-        let capture_client = match audio_client.get_audiocaptureclient() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = cfg_tx.send(Err(crate::errcode::ec(crate::errcode::E_CAPTURE_CLIENT, e)));
-                return;
-            }
-        };
-        if let Err(e) = audio_client.start_stream() {
-            let _ = cfg_tx.send(Err(crate::errcode::ec(crate::errcode::E_LOOPBACK_START, e)));
-            return;
-        }
-
-        // 設定通知に成功 → 停止フラグが立つまでキャプチャ。
-        let _ = cfg_tx.send(Ok((sample_rate, channels)));
-        let mut queue: VecDeque<u8> = VecDeque::new();
-        while !stop_t.load(Ordering::Relaxed) {
-            // 無音時はイベントが来ないので200msでタイムアウトして stop を再評価。
-            if h_event.wait_for_event(200).is_err() {
-                continue;
-            }
-            if capture_client.read_from_device_to_deque(&mut queue).is_err() {
-                continue;
-            }
-            if let Ok(mut buf) = samples_t.lock() {
-                push_pcm_bytes_as_f32(&mut queue, bits, &mut buf);
-            }
-        }
-        let _ = audio_client.stop_stream();
+        let _ = tx.send(Ok(()));
+        device::run_capture_loop(first, &mut opener, &shared_t, &stop_t, &*clock, stall_ms);
     });
-
-    match cfg_rx.recv() {
-        Ok(Ok((sample_rate, channels))) => Ok(Capture {
-            stop,
-            samples,
-            sample_rate,
-            channels,
-            join,
-        }),
+    match rx.recv() {
+        Ok(Ok(())) => Ok(Capture { stop, shared, join }),
         Ok(Err(e)) => {
             let _ = join.join();
             Err(e)
         }
-        Err(_) => Err(crate::errcode::E_LOOPBACK_THREAD_INIT.into()),
-    }
-}
-
-/// WASAPIキャプチャの生バイト列を f32 サンプルへ変換して追記する。
-/// 共有モードのミックスフォーマットは通常 32bit float。16bit PCM もフォールバック対応。
-#[cfg(windows)]
-fn push_pcm_bytes_as_f32(queue: &mut std::collections::VecDeque<u8>, bits: u16, out: &mut Vec<f32>) {
-    if bits == 16 {
-        while queue.len() >= 2 {
-            let lo = queue.pop_front().unwrap();
-            let hi = queue.pop_front().unwrap();
-            let s = i16::from_le_bytes([lo, hi]);
-            out.push(s as f32 / i16::MAX as f32);
-        }
-    } else {
-        // 既定: 32bit float little-endian。
-        while queue.len() >= 4 {
-            let b0 = queue.pop_front().unwrap();
-            let b1 = queue.pop_front().unwrap();
-            let b2 = queue.pop_front().unwrap();
-            let b3 = queue.pop_front().unwrap();
-            out.push(f32::from_le_bytes([b0, b1, b2, b3]));
-        }
+        Err(_) => Err(thread_init_err.into()),
     }
 }
 
@@ -675,15 +527,46 @@ mod tests {
         }
     }
 
+    /// 実デバイスのスモークテスト（手動・Windows）: 既定マイク＋既定出力のループバックを数秒録り、
+    /// ライブ監視が流れ、2 トラックが同じ時間軸で取れることを確かめる。
+    /// 実行: `cargo test --lib -- --ignored real_device_smoke --nocapture`（録音中に音を再生すると良い）。
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "実デバイスが要る（手動）"]
+    fn real_device_smoke_mix() {
+        use crate::capture::monitor::MonitorSnapshot;
+        let snaps: Arc<Mutex<Vec<MonitorSnapshot>>> = Arc::new(Mutex::new(Vec::new()));
+        let s2 = snaps.clone();
+        let sink: MonitorSink = Arc::new(move |snap| s2.lock().unwrap().push(snap));
+        let secs = std::env::var("QS_SMOKE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(6u64);
+        let rec = start(None, Some("mix".into()), Some(sink)).expect("start mix");
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        let out = rec.finish(KeepRaw::No).expect("finish");
+        let snaps = snaps.lock().unwrap();
+        for snap in snaps.iter().step_by(10) {
+            let line: Vec<String> = snap
+                .sources
+                .iter()
+                .map(|s| format!("{}={} [{}] peak {:.1} dBFS rms {:.1}", s.role, s.device, s.status, s.peak_db, s.rms_db))
+                .collect();
+            println!("{}", line.join(" | "));
+        }
+        let got = out.mono16k.len() as f64 / WHISPER_SR as f64;
+        println!("snapshots={} mixed16k={:.2}s", snaps.len(), got);
+        assert!(snaps.len() as u64 >= secs * 10 - 10, "約10Hzで監視が流れる");
+        assert!(snaps.iter().all(|s| s.sources.len() == 2));
+        assert!((got - secs as f64).abs() < 1.0, "録音長が壁時計に揃う: {got}");
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn loopback_and_mix_are_unsupported_off_windows() {
         assert_eq!(
-            start(None, Some("loopback".into())).err().unwrap(),
+            start(None, Some("loopback".into()), None).err().unwrap(),
             crate::errcode::E_LOOPBACK_UNSUPPORTED
         );
         assert_eq!(
-            start(None, Some("mix".into())).err().unwrap(),
+            start(None, Some("mix".into()), None).err().unwrap(),
             crate::errcode::E_MIXED_UNSUPPORTED
         );
     }
@@ -694,7 +577,7 @@ mod tests {
     fn start_input_falls_back_or_fails_cleanly() {
         // 存在しないデバイス名は既定へフォールバック。デバイスが無い環境（CI）は
         // 安定コードのエラーになる。いずれもパニックせず、成功時は即停止できる。
-        match start(Some("qs-no-such-device".into()), None) {
+        match start(Some("qs-no-such-device".into()), None, None) {
             Ok(rec) => {
                 let _ = rec.finish(KeepRaw::No);
             }

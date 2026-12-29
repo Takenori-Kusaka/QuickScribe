@@ -493,5 +493,19 @@
     "no_speech": "Sin voz",
     "show_all": "Mostrar {n} más",
     "collapse": "Contraer"
+  },
+  "monitor": {
+    "title": "Entrada de grabación",
+    "waiting": "Comprobando la entrada…",
+    "role_mic": "Micrófono",
+    "role_system": "Audio del sistema",
+    "status_ok": "OK",
+    "status_silent": "Sin señal",
+    "status_reconnecting": "Reconectando",
+    "status_lost": "Perdido",
+    "warn_silent": "{source}: sin señal. Revisa el silencio y el dispositivo seleccionado.",
+    "warn_reconnecting": "{source}: el dispositivo cambió, reconectando… (la grabación continúa)",
+    "warn_lost": "{source}: no se encuentra el dispositivo. Revisa la conexión (la grabación se reanuda sola cuando vuelva).",
+    "headphones_hint": "Se recomiendan auriculares. Con altavoces, la voz de la otra persona también entra en tu micrófono (los duplicados se eliminan automáticamente, pero no siempre)."
   }
 }
