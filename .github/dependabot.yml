@@ -38,6 +38,14 @@ updates:
         update-types:
           - "version-update:semver-minor"
           - "version-update:semver-major"
+      # windows クレートは tauri / tao / wry / webview2-com が使う版(現在 0.62 系)に揃える
+      # (src-tauri/Cargo.toml のコメント参照: HWND 等の型を tauri 側と整合させ、windows 系
+      # クレートの重複ビルドを避ける)。単独で先行する bump PR(例: #807 の 0.101)は方針外のため抑止。
+      # ★解除/更新条件: tauri 側が windows クレートを上げたら、Cargo.toml を同じ系列へ手動で
+      #   追随し、ここの上限(>=0.63)をその次の系列へ更新する。
+      - dependency-name: "windows"
+        versions:
+          - ">=0.63"
 
   # npm 依存（@tauri-apps/* / svelte / vite / vitest / wdio 等）
   - package-ecosystem: "npm"
