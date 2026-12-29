@@ -29,6 +29,11 @@ impl Segment {
     fn ch(&self) -> usize {
         self.channels.max(1) as usize
     }
+    /// 区間の終端（録音開始からの ms）。
+    pub fn end_ms(&self) -> f64 {
+        self.start_ms + self.frames_to_ms(self.frames())
+    }
+
     pub fn frames(&self) -> usize {
         self.samples.len() / self.ch()
     }

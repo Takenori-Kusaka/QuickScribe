@@ -172,23 +172,14 @@ impl Recording {
         if self.mode == Mode::Dual {
             let system = tracks.pop().unwrap_or_default();
             let mic = tracks.pop().unwrap_or_default();
-            let raw = |r: Recorded| {
-                r.raw.map(|samples| RawAudio {
-                    samples,
-                    sample_rate: r.sample_rate,
-                    channels: r.channels,
-                })
-            };
-            let (mic16k, mic_raw) = {
-                let mut m = render_track(mic, keep);
-                let mono = std::mem::take(&mut m.mono16k);
-                (mono, raw(m))
-            };
-            let (system16k, system_raw) = {
-                let mut s = render_track(system, keep);
-                let mono = std::mem::take(&mut s.mono16k);
-                (mono, raw(s))
-            };
+            // 2 本を録音開始=0・同じ長さにそろえる（保存した 2 ファイルを重ねて聞ける／再文字起こしできる）。
+            let total_ms = [&mic, &system]
+                .iter()
+                .flat_map(|t| t.iter().map(Segment::end_ms))
+                .fold(0.0f64, f64::max);
+            let total16k = (total_ms * WHISPER_SR as f64 / 1000.0).round() as usize;
+            let (mic16k, mic_raw) = aligned_track(mic, keep, total_ms, total16k);
+            let (system16k, system_raw) = aligned_track(system, keep, total_ms, total16k);
             return Ok(Recorded {
                 mono16k: Vec::new(),
                 raw: None,
@@ -261,6 +252,44 @@ pub(crate) fn test_recording_dual(mic: Vec<Segment>, system: Vec<Segment>) -> Re
         captures: vec![cap(Role::Mic, mic), cap(Role::System, system)],
         monitor: None,
     }
+}
+
+/// 別トラック録音の 1 本を、録音開始=0・長さ `total_ms` の 16k mono と保存用の原音にする（ADR-0038 決定5）。
+/// 原音は先頭（最初のパケットまで）と末尾を無音で埋める。空のトラック（何も再生されずループバックに
+/// パケットが来なかった等）は原音を持たない＝保存は 16k mono の無音にフォールバックする。
+fn aligned_track(
+    segments: Vec<Segment>,
+    keep: KeepRaw,
+    total_ms: f64,
+    total16k: usize,
+) -> (Vec<f32>, Option<RawAudio>) {
+    let mut mono = timeline::render_mono_16k(&segments);
+    mono.resize(total16k, 0.0);
+    if keep == KeepRaw::No || segments.is_empty() {
+        return (mono, None);
+    }
+    let start_ms = segments[0].start_ms;
+    let raw = match timeline::into_native(segments) {
+        Ok((mut samples, sample_rate, channels)) => {
+            let ch = channels.max(1) as usize;
+            let frames = |ms: f64| (ms * sample_rate as f64 / 1000.0).round() as usize;
+            let mut out = vec![0.0f32; frames(start_ms) * ch];
+            out.append(&mut samples);
+            out.resize(frames(total_ms).max(out.len() / ch) * ch, 0.0);
+            RawAudio {
+                samples: out,
+                sample_rate,
+                channels,
+            }
+        }
+        // 途中で形式が変わった（デバイス切替）→ 16k mono で保存（既に録音開始=0・同じ長さ）。
+        Err(_) => RawAudio {
+            samples: mono.clone(),
+            sample_rate: WHISPER_SR,
+            channels: 1,
+        },
+    };
+    (mono, Some(raw))
 }
 
 /// 複数の 16kHz mono ストリームを加算合成し [-1,1] にクリップする（S1.3 Phase1 / 純粋）。
@@ -646,14 +675,34 @@ mod tests {
         let rec = test_recording_dual(mic, sys);
         let out = rec.finish(KeepRaw::Yes).unwrap();
         let d = out.dual.expect("dual");
-        assert!((d.mic16k.len() as i32 - 160).abs() <= 1);
+        // 2 本は同じ長さ（短い方は末尾を無音で埋める）。
+        assert_eq!(d.mic16k.len(), 8000 + 160);
         assert_eq!(d.system16k.len(), 8000 + 160, "システム側は 500ms 後ろに置かれる");
         assert_eq!(d.system16k[100], 0.0);
         assert_eq!(d.system16k[8050], 0.5);
+        assert_eq!(d.mic16k[100], 0.25);
+        assert_eq!(d.mic16k[8050], 0.0);
+        // 保存用の原音も録音開始=0・同じ長さ（510ms）にそろえる（再文字起こしで重ねられるように）。
         let mic_raw = d.mic_raw.expect("保存用の原音（マイク）");
-        assert_eq!((mic_raw.sample_rate, mic_raw.channels, mic_raw.samples.len()), (32_000, 2, 640));
-        assert!(d.system_raw.is_some());
+        assert_eq!((mic_raw.sample_rate, mic_raw.channels, mic_raw.samples.len()), (32_000, 2, 16_320 * 2));
+        assert_eq!(mic_raw.samples[0], 0.25);
+        let sys_raw = d.system_raw.expect("保存用の原音（システム）");
+        assert_eq!((sys_raw.sample_rate, sys_raw.channels, sys_raw.samples.len()), (WHISPER_SR, 1, 8160));
+        assert_eq!(sys_raw.samples[7999], 0.0, "先頭の 500ms は無音");
+        assert_eq!(sys_raw.samples[8000], 0.5);
         assert!(out.mono16k.is_empty(), "dual は合成音を作らない（メモリ節約）");
+    }
+
+    #[test]
+    fn finish_dual_fills_empty_track_with_silence() {
+        // 何も再生されていないとループバックはパケットが来ず空になる → マイクと同じ長さの無音にし、
+        // 原音は持たない（保存は 16k mono の無音 WAV にフォールバック＝空ファイルを作らない）。
+        use crate::capture::timeline::Segment;
+        let mic = vec![Segment { start_ms: 0.0, sample_rate: WHISPER_SR, channels: 1, samples: vec![0.1; 320] }];
+        let d = test_recording_dual(mic, Vec::new()).finish(KeepRaw::Yes).unwrap().dual.unwrap();
+        assert_eq!(d.system16k, vec![0.0; 320]);
+        assert!(d.system_raw.is_none());
+        assert_eq!(d.mic_raw.unwrap().samples.len(), 320);
     }
 
     #[test]

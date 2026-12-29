@@ -69,6 +69,7 @@
 | D12 | ubiquitous | `[相手N]` labels shall be offered in the existing speaker-rename UI (same as `[話者N]`). | `src/lib/speakers.test.ts` detectAllSpeakers / `App.svelte.test.ts` 別トラック録音 |
 | D13 | ubiquitous | The labels passed on stop shall be the UI-language strings. | `App.svelte.test.ts` 停止時に UI 言語の話者ラベルを渡す |
 | D14 | ubiquitous | Stopping shall signal all sources before joining, so both tracks end at the same time. | 実機スモーク `record::tests::real_device_smoke_dual`（手動・#[ignore]） |
+| D15 | ubiquitous | Both tracks (16 kHz and saved original) shall start at recording start and have the same length; an empty track (no loopback packets because nothing played) shall become silence and be saved as 16 kHz mono silence (never an empty file). | `record::tests::finish_dual_returns_two_aligned_tracks` / `finish_dual_fills_empty_track_with_silence` |
 
 ## BDD 例
 
