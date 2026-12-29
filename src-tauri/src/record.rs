@@ -122,6 +122,10 @@ impl Recording {
     /// `keep` が `KeepRaw::No` なら保存用の原音は返さず、この関数を抜けた時点で解放する。
     pub fn finish(mut self, keep: KeepRaw) -> Result<Recorded, String> {
         self.stop_monitor();
+        // 全ソースに先に停止を伝えてから join する（順に止めると後のソースだけ長く録れてしまう）。
+        for cap in &self.captures {
+            cap.stop.store(true, Ordering::Relaxed);
+        }
         let mut tracks: Vec<Vec<Segment>> = Vec::new();
         for cap in std::mem::take(&mut self.captures) {
             tracks.push(cap.finish()?);
