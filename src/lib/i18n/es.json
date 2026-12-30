@@ -196,7 +196,7 @@
     "diarize": "Distinguir hablantes",
     "tip_diarize": "Detecta varios hablantes y etiqueta cada uno (descarga datos de reconocimiento de hablante en el primer uso). Para grabaciones de reuniones y entrevistas.",
     "source_dual": "Micrófono + audio del sistema (pistas separadas, distingue tu voz de la de los demás)",
-    "tip_record_source_dual": "\"Pistas separadas\" graba tu voz (micrófono) y la de la otra parte (audio del sistema) por separado, transcribe ambas y las une en una sola transcripción con [Yo] / [Otro] ([Otro 1], [Otro 2]… si hay varias personas). La transcripción se hace dos veces y, en la nube, cuesta hasta el doble. Se recomiendan auriculares.",
+    "tip_record_source_dual": "\"Pistas separadas\" graba tu voz (micrófono) y la de la otra parte (audio del sistema) por separado, transcribe ambas y las une en una sola transcripción con [Yo] / [Otro] ([Otro 1], [Otro 2]… si hay varias personas y \"Distinguir hablantes\" está activado). La transcripción se hace dos veces y, en la nube, cuesta hasta el doble. Se recomiendan auriculares.",
     "stt_dual_cost_note": "Con la fuente \"pistas separadas\", el micrófono y el audio del sistema se envían por separado, así que el coste en la nube es hasta el doble (las pistas en silencio no se envían)."
   },
   "speakers": {
@@ -477,7 +477,9 @@
       "E_YTDLP_DOWNLOAD": "Error al descargar yt-dlp: {detail}",
       "E_YTDLP_EXEC": "Error al descargar audio: {detail}",
       "E_YTDLP_INVALID_URL": "URL de video inválida. Proporcione una URL de YouTube o Twitch: {detail}",
-      "E_DUAL_UNSUPPORTED": "La grabación del micrófono y del audio del sistema en pistas separadas no es compatible en esta plataforma."
+      "E_DUAL_UNSUPPORTED": "La grabación del micrófono y del audio del sistema en pistas separadas no es compatible en esta plataforma.",
+      "E_DUAL_MIC_FAILED": "No se pudo transcribir tu lado (micrófono). Solo se muestra el otro lado. Causa: {detail}",
+      "E_DUAL_SYSTEM_FAILED": "No se pudo transcribir el otro lado (audio del sistema). Solo se muestra tu lado. Causa: {detail}"
     },
     "unknown": "Se produjo un error desconocido."
   },

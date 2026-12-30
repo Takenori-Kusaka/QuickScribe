@@ -196,7 +196,7 @@
     "diarize": "Distinguish speakers",
     "tip_diarize": "Detect multiple speakers and label each one (downloads speaker-recognition data on first use). For meeting and interview recordings.",
     "source_dual": "Microphone + system audio (separate tracks, tells you and others apart)",
-    "tip_record_source_dual": "\"Separate tracks\" records your voice (microphone) and the other side (system audio) separately, transcribes both and merges them into one transcript labeled [Me] / [Other] ([Other 1], [Other 2]… for several people). Transcription takes two passes, and cloud transcription costs up to 2×. Headphones are recommended.",
+    "tip_record_source_dual": "\"Separate tracks\" records your voice (microphone) and the other side (system audio) separately, transcribes both and merges them into one transcript labeled [Me] / [Other] ([Other 1], [Other 2]… for several people when \"Distinguish speakers\" is on). Transcription takes two passes, and cloud transcription costs up to 2×. Headphones are recommended.",
     "stt_dual_cost_note": "With the \"separate tracks\" source, the microphone and system audio are sent separately, so cloud cost is up to 2× (silent tracks are not sent)."
   },
   "speakers": {
@@ -477,7 +477,9 @@
       "E_YTDLP_DOWNLOAD": "Failed to download yt-dlp: {detail}",
       "E_YTDLP_EXEC": "Failed to download audio: {detail}",
       "E_YTDLP_INVALID_URL": "Invalid video URL. Please provide a YouTube or Twitch URL: {detail}",
-      "E_DUAL_UNSUPPORTED": "Recording microphone and system audio as separate tracks is not supported on this platform."
+      "E_DUAL_UNSUPPORTED": "Recording microphone and system audio as separate tracks is not supported on this platform.",
+      "E_DUAL_MIC_FAILED": "Transcribing your side (microphone) failed. Showing only the other side. Cause: {detail}",
+      "E_DUAL_SYSTEM_FAILED": "Transcribing the other side (system audio) failed. Showing only your side. Cause: {detail}"
     },
     "unknown": "An unknown error occurred."
   },

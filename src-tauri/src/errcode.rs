@@ -42,6 +42,9 @@ pub const E_REC_BUFFER: &str = "E_REC_BUFFER";
 pub const E_LOOPBACK_UNSUPPORTED: &str = "E_LOOPBACK_UNSUPPORTED";
 pub const E_MIXED_UNSUPPORTED: &str = "E_MIXED_UNSUPPORTED";
 pub const E_DUAL_UNSUPPORTED: &str = "E_DUAL_UNSUPPORTED";
+/// 別トラック録音で片方のトラックだけ文字起こしに失敗した（警告 / もう片方の結果は出る）。
+pub const E_DUAL_MIC_FAILED: &str = "E_DUAL_MIC_FAILED";
+pub const E_DUAL_SYSTEM_FAILED: &str = "E_DUAL_SYSTEM_FAILED";
 pub const E_NO_INPUT_DEVICE: &str = "E_NO_INPUT_DEVICE";
 pub const E_INPUT_CONFIG: &str = "E_INPUT_CONFIG";
 pub const E_UNSUPPORTED_FORMAT: &str = "E_UNSUPPORTED_FORMAT";
@@ -172,6 +175,8 @@ pub const ALL: &[&str] = &[
     E_LOOPBACK_UNSUPPORTED,
     E_MIXED_UNSUPPORTED,
     E_DUAL_UNSUPPORTED,
+    E_DUAL_MIC_FAILED,
+    E_DUAL_SYSTEM_FAILED,
     E_NO_INPUT_DEVICE,
     E_INPUT_CONFIG,
     E_UNSUPPORTED_FORMAT,

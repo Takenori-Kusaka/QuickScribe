@@ -533,7 +533,8 @@ fn transcribe_blocking_with_diarize<R: tauri::Runtime>(
 /// 別トラック録音（dual）の文字起こし（ADR-0038 決定1・2・6）。
 /// トラックごとに区間で文字起こしし（無音トラックは飛ばす）、システムトラックだけ話者特定、
 /// マイク側のエコーを除き、1 本の時系列トランスクリプトへ統合する。
-/// 話者特定は設定トグルに関係なく行う（Deciders 要件）。使えなければ `[相手]` 1 種になる。
+/// 話者特定は「話者を区別する」設定に従う（オフ・使えないときは `[相手]` 1 種）。
+/// 片方のトラックだけ失敗したら、もう片方で結果を作り `job-warning` で知らせる（両方失敗でエラー）。
 fn transcribe_dual_blocking<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     job_id: Option<job::JobId>,
@@ -550,37 +551,26 @@ fn transcribe_dual_blocking<R: tauri::Runtime>(
     let engine = make_engine(&rt, Vec::new());
     let n = i32::from(mic_active) + i32::from(sys_active);
     let span = 100 / n;
-    let mic_segs = if mic_active {
-        engine.transcribe_segments(&dual.mic, Some("ja"), progress_sink(app, job_id, 0, span), segment_sink(app, job_id))?
-    } else {
-        Vec::new()
-    };
+    // 片方が失敗してももう片方は続ける（Decider 2026-12-30）。両方だめなときだけ combine がエラーにする。
+    let mic = mic_active.then(|| {
+        engine.transcribe_segments(&dual.mic, Some("ja"), progress_sink(app, job_id, 0, span), segment_sink(app, job_id))
+    });
     let sys_base = if mic_active { span } else { 0 };
-    let sys_segs = if sys_active {
+    let system = sys_active.then(|| {
         engine.transcribe_segments(
             &dual.system,
             Some("ja"),
             progress_sink(app, job_id, sys_base, span),
             segment_sink(app, job_id),
-        )?
-    } else {
-        Vec::new()
-    };
-    let turns = if sys_segs.is_empty() {
-        Vec::new()
-    } else {
-        resolve_speaker_turns(app, &dual.system)
-    };
-    let mic_kept = dual_transcript::dedupe_echo(mic_segs, &sys_segs);
-    let sys_labeled = sys_segs
-        .into_iter()
-        .map(|s| {
-            let spk = diarize::assign_speaker(s.start_cs, s.end_cs, &turns);
-            (s, spk)
-        })
-        .collect();
-    let lines = dual_transcript::merge(mic_kept, sys_labeled);
-    let text = dual_transcript::format_lines(&lines, &dual.labels, timestamps);
+        )
+    });
+    // 話者特定は「話者を区別する」設定に従う（Decider 2026-12-30）。オフなら呼ばない＝データの DL も起きない。
+    let diarize = rt.stt.diarize.then_some(|| resolve_speaker_turns(app, &dual.system));
+    let combined = dual_transcript::combine(mic, system, diarize)?;
+    if let Some(w) = job_id.and_then(|jid| dual_warning(jid, combined.failed.clone())) {
+        let _ = app.emit("job-warning", w);
+    }
+    let text = dual_transcript::format_lines(&combined.lines, &dual.labels, timestamps);
     finish_transcript(app, &text);
     Ok(text)
 }
@@ -647,6 +637,25 @@ impl JobExec {
 struct JobProgress {
     job_id: job::JobId,
     progress: u8,
+}
+
+/// 別トラック録音で片方のトラックだけ失敗したときの警告（`job-warning` イベント）。
+/// `code` は失敗した側（E_DUAL_MIC_FAILED / E_DUAL_SYSTEM_FAILED）、`cause` はその原因のエラー。
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JobWarning {
+    job_id: job::JobId,
+    code: &'static str,
+    cause: String,
+}
+
+fn dual_warning(job_id: job::JobId, failed: Option<(dual_transcript::FailedTrack, String)>) -> Option<JobWarning> {
+    let (track, cause) = failed?;
+    let code = match track {
+        dual_transcript::FailedTrack::Mic => errcode::E_DUAL_MIC_FAILED,
+        dual_transcript::FailedTrack::System => errcode::E_DUAL_SYSTEM_FAILED,
+    };
+    Some(JobWarning { job_id, code, cause })
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -2063,6 +2072,18 @@ mod tests {
         let text = std::fs::read_to_string(path).unwrap();
         let n = seen.lock().unwrap().len();
         (text, n, dir)
+    }
+
+    #[test]
+    fn dual_warning_names_the_failed_side() {
+        use dual_transcript::FailedTrack;
+        assert_eq!(dual_warning(7, None), None);
+        let w = dual_warning(7, Some((FailedTrack::System, "E_GEMINI_HTTP|500".into()))).unwrap();
+        assert_eq!((w.job_id, w.code, w.cause.as_str()), (7, errcode::E_DUAL_SYSTEM_FAILED, "E_GEMINI_HTTP|500"));
+        let w = dual_warning(7, Some((FailedTrack::Mic, "x".into()))).unwrap();
+        assert_eq!(w.code, errcode::E_DUAL_MIC_FAILED);
+        assert!(errcode::ALL.contains(&errcode::E_DUAL_MIC_FAILED));
+        assert!(errcode::ALL.contains(&errcode::E_DUAL_SYSTEM_FAILED));
     }
 
     #[test]

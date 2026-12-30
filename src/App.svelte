@@ -62,6 +62,8 @@
   // 録音中のライブ監視（ADR-0038）: ソースごとのレベル・デバイス名・状態。録音外は空。
   let monitorSources = $state<SourceMonitor[]>([]);
   let error = $state<string | null>(null);
+  // 別トラック録音で片方のトラックだけ文字起こしに失敗した警告（ADR-0038 / 結果自体は出ている）。
+  let jobWarning = $state<string | null>(null);
   let startedAt = $state<number | null>(null);
   let status = $state<string>("");
   let eta = $state<string>("");
@@ -943,6 +945,7 @@
   // 録音トグル（S1.1）。開始でマイク収集、停止で文字起こし→保存→表示まで貫通する。
   async function toggle() {
     error = null;
+    jobWarning = null;
     if (!recording) {
       try {
         monitorSources = [];
@@ -1180,6 +1183,15 @@
       // 安定エラーコード(E_XXX)をローカライズして表示（生コードを露出させない / #462）。
       error = errorText(e.payload.code, $_);
     });
+    // 片方のトラックだけ失敗（ADR-0038）: 失敗した側と原因（ローカライズ済み）を警告として出す。
+    const unJobWarning = listen<{ jobId: number; code: string; cause: string }>(
+      "job-warning",
+      (e) => {
+        jobWarning = $_(`errors.rust.${e.payload.code}`, {
+          values: { detail: errorText(e.payload.cause, $_) },
+        });
+      },
+    );
     return () => {
       clearMomentaryTimer();
       unToggle.then((f) => f());
@@ -1196,6 +1208,7 @@
       unJobSegment.then((f) => f());
       unJobDone.then((f) => f());
       unJobError.then((f) => f());
+      unJobWarning.then((f) => f());
     };
   });
 </script>
@@ -1689,6 +1702,9 @@
 
     {#if error}
       <p class="error" role="alert">{error}</p>
+    {/if}
+    {#if jobWarning}
+      <p class="job-warning" role="status" data-testid="job-warning">{jobWarning}</p>
     {/if}
   </div>
   <!-- 右下に控えめなバージョン表示。どの版での実行結果かを共有しやすくする。 -->
@@ -3634,6 +3650,14 @@
   }
   .center {
     text-align: center;
+  }
+  .job-warning {
+    font-size: 0.78rem;
+    color: var(--color-warning-text);
+    background: var(--color-warning-bg);
+    border: 1px solid var(--color-warning-border);
+    border-radius: 10px;
+    padding: 0.6rem 0.8rem;
   }
   .error {
     font-size: 0.78rem;

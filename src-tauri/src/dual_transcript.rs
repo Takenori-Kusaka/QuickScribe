@@ -3,6 +3,7 @@
 // - スピーカー回り込み（エコー）で両トラックに出た同じ発話を、マイク側から取り除く。
 // - 無音トラックの判定（whisper の無音幻覚と、無駄なクラウド送信を避ける）。
 
+use crate::diarize::{assign_speaker, SpeakerSegment};
 use crate::stt::TimedSegment;
 
 /// エコー判定で区間を前後に広げる幅（センチ秒）。遅延・区間境界の揺れ・トラック間誤差を吸収。
@@ -196,6 +197,64 @@ pub fn format_lines(lines: &[Line], labels: &TrackLabels, timestamps: bool) -> S
 /// （whisper は無音から定型句を幻覚する / 相手のいない録音で空のクラウド送信をしない）。
 pub fn is_effectively_silent(audio: &[f32]) -> bool {
     !audio.iter().any(|s| s.abs() >= SILENT_TRACK_PEAK)
+}
+
+/// 文字起こしに失敗したトラック。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedTrack {
+    Mic,
+    System,
+}
+
+/// 2 トラックをまとめた結果。片方だけ失敗したときは `failed` にその側とエラーを持つ。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Combined {
+    pub lines: Vec<Line>,
+    pub failed: Option<(FailedTrack, String)>,
+}
+
+/// トラックごとの文字起こし結果を 1 本にまとめる（ADR-0038 決定1・2 / Decider 2026-12-30）。
+///
+/// - `mic` / `system`: `None` は無音で文字起こししなかったトラック。
+/// - `diarize`: 「話者を区別する」がオンのときだけ `Some`。システム側に発話があるときだけ呼ぶ
+///   （オフなら呼ばない＝話者特定データのダウンロードも起きず、相手はすべて `[相手]`）。
+/// - 片方だけ失敗したら、成功した側で結果を作り `failed` で知らせる。成功した側が無ければ失敗
+///   （両方失敗ならマイク側のエラー）。エコー除去は両方成功したときだけ行う。
+pub fn combine<F>(
+    mic: Option<Result<Vec<TimedSegment>, String>>,
+    system: Option<Result<Vec<TimedSegment>, String>>,
+    diarize: Option<F>,
+) -> Result<Combined, String>
+where
+    F: FnOnce() -> Vec<SpeakerSegment>,
+{
+    let failed = match (&mic, &system) {
+        // 失敗した側があり、もう片方も成功していない（失敗/無音で未送信）→ 何も得られないので失敗。
+        (Some(Err(m)), other) if !matches!(other, Some(Ok(_))) => return Err(m.clone()),
+        (other, Some(Err(s))) if !matches!(other, Some(Ok(_))) => return Err(s.clone()),
+        (Some(Err(m)), _) => Some((FailedTrack::Mic, m.clone())),
+        (_, Some(Err(s))) => Some((FailedTrack::System, s.clone())),
+        _ => None,
+    };
+    let ok = |r: Option<Result<Vec<TimedSegment>, String>>| r.and_then(Result::ok);
+    let (mic_segs, sys_segs) = (ok(mic), ok(system));
+    let sys_segs = sys_segs.unwrap_or_default();
+    let mic_segs = dedupe_echo(mic_segs.unwrap_or_default(), &sys_segs);
+    let turns = match diarize {
+        Some(f) if !sys_segs.is_empty() => f(),
+        _ => Vec::new(),
+    };
+    let sys_labeled = sys_segs
+        .into_iter()
+        .map(|s| {
+            let spk = assign_speaker(s.start_cs, s.end_cs, &turns);
+            (s, spk)
+        })
+        .collect();
+    Ok(Combined {
+        lines: merge(mic_segs, sys_labeled),
+        failed,
+    })
 }
 
 #[cfg(test)]
@@ -490,5 +549,108 @@ mod tests {
         assert!(is_effectively_silent(&[0.0; 1600]));
         assert!(is_effectively_silent(&[0.001, -0.002, 0.003]));
         assert!(!is_effectively_silent(&[0.0, 0.01, 0.0]));
+    }
+
+    // ─── combine（トラックの結果をまとめる / Decider 2026-12-30）───
+
+    fn turn(start_cs: i64, end_cs: i64, speaker: i32) -> SpeakerSegment {
+        SpeakerSegment {
+            start_cs,
+            end_cs,
+            speaker,
+        }
+    }
+
+    fn no_diarize() -> Option<fn() -> Vec<SpeakerSegment>> {
+        None
+    }
+
+    #[test]
+    fn combine_without_diarization_labels_all_system_speech_as_one_other() {
+        // 「話者を区別する」がオフ → 話者特定を呼ばない（モデル DL も起きない）。相手は 1 種。
+        let out = combine(
+            Some(Ok(vec![seg(0, 100, "はじめまして")])),
+            Some(Ok(vec![seg(200, 300, "よろしく"), seg(400, 500, "どうも")])),
+            no_diarize(),
+        )
+        .unwrap();
+        assert_eq!(out.failed, None);
+        let spk: Vec<Speaker> = out.lines.iter().map(|l| l.speaker).collect();
+        assert_eq!(
+            spk,
+            vec![Speaker::Me, Speaker::Other(None), Speaker::Other(None)]
+        );
+    }
+
+    #[test]
+    fn combine_with_diarization_assigns_system_speakers() {
+        let out = combine(
+            None,
+            Some(Ok(vec![seg(0, 100, "a"), seg(200, 300, "b")])),
+            Some(|| vec![turn(0, 150, 0), turn(150, 400, 1)]),
+        )
+        .unwrap();
+        let spk: Vec<Speaker> = out.lines.iter().map(|l| l.speaker).collect();
+        assert_eq!(spk, vec![Speaker::Other(Some(0)), Speaker::Other(Some(1))]);
+    }
+
+    #[test]
+    fn combine_does_not_diarize_when_system_has_no_speech() {
+        let out = combine(
+            Some(Ok(vec![seg(0, 100, "ひとりごと")])),
+            None,
+            Some(|| -> Vec<SpeakerSegment> {
+                panic!("システム側に発話が無いなら話者特定しない")
+            }),
+        )
+        .unwrap();
+        assert_eq!(out.lines.len(), 1);
+    }
+
+    #[test]
+    fn combine_keeps_mic_result_when_system_fails() {
+        // 片方が失敗 → 成功した側で結果を作り、失敗した側を知らせる。エコー除去の相手が無いのでマイクは全部残す。
+        let out = combine(
+            Some(Ok(vec![seg(0, 100, "資料を共有しますね")])),
+            Some(Err("E_GEMINI_HTTP|500".into())),
+            Some(|| -> Vec<SpeakerSegment> { panic!("失敗した側は話者特定しない") }),
+        )
+        .unwrap();
+        assert_eq!(
+            out.failed,
+            Some((FailedTrack::System, "E_GEMINI_HTTP|500".to_string()))
+        );
+        assert_eq!(out.lines.len(), 1);
+        assert_eq!(out.lines[0].speaker, Speaker::Me);
+    }
+
+    #[test]
+    fn combine_keeps_system_result_when_mic_fails() {
+        let out = combine(
+            Some(Err("boom".into())),
+            Some(Ok(vec![seg(0, 100, "どうも")])),
+            no_diarize(),
+        )
+        .unwrap();
+        assert_eq!(out.failed, Some((FailedTrack::Mic, "boom".to_string())));
+        assert_eq!(out.lines[0].speaker, Speaker::Other(None));
+    }
+
+    #[test]
+    fn combine_fails_only_when_no_track_succeeds() {
+        // 両方失敗 → ジョブ失敗（マイク側のエラーを返す）。
+        let err = combine(
+            Some(Err("mic".into())),
+            Some(Err("sys".into())),
+            no_diarize(),
+        )
+        .unwrap_err();
+        assert_eq!(err, "mic");
+        // 片方失敗・もう片方は無音で送っていない → 何も得られないので失敗。
+        let err = combine(None, Some(Err("sys".into())), no_diarize()).unwrap_err();
+        assert_eq!(err, "sys");
+        // どちらも無音 → 空の結果（失敗ではない）。
+        let out = combine(None, None, no_diarize()).unwrap();
+        assert!(out.lines.is_empty() && out.failed.is_none());
     }
 }

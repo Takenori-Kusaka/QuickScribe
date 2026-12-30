@@ -62,7 +62,7 @@
 | D5 | event | When a mic segment overlaps (±1.0 s) a system segment and their normalized text is similar (bigram Dice ≥ 0.6, or containment ≥ 0.8 for mic texts ≥ 8 chars), the system shall drop the mic segment and keep the system one. | `dual_transcript::tests::dedupe_*` |
 | D6 | unwanted | If the texts are dissimilar, or they do not overlap in time, or the mic segment is the longer one containing extra speech, then the system shall keep both. | `dual_transcript::tests::dedupe_keeps_*` |
 | D7 | unwanted | If a track is effectively silent (peak < -50 dBFS), then the system shall not transcribe it (no hallucinated lines, no cloud request). | `dual_transcript::tests::silent_track_detection` / `lib::tests::stop_recording_dual_skips_silent_track` |
-| D8 | ubiquitous | With dual, the system shall diarize only the system track (diarization unavailable → single `[相手]`). | `dual_transcript::tests::merge_labels_multiple_remote_speakers` |
+| D8 | state | With dual, the system shall diarize only the system track, and only while "話者を区別する" is on; while it is off, no diarization runs (no model download) and all system lines are `[相手]` (Decider 2026-12-30). Diarization unavailable → single `[相手]`. | `dual_transcript::tests::combine_without_diarization_labels_all_system_speech_as_one_other` / `combine_with_diarization_assigns_system_speakers` / `combine_does_not_diarize_when_system_has_no_speech` / `merge_labels_multiple_remote_speakers` |
 | D9 | ubiquitous | While dual is selected, the UI shall recommend headphones. | `src/lib/RecordingMonitor.svelte.test.ts` |
 | D10 | ubiquitous | When audio saving is on, dual shall save two files `rec-<ts>-mic.*` and `rec-<ts>-system.*`. | `lib::tests::stop_recording_dual_merges_tracks` |
 | D11 | ubiquitous | The cost hint shall state that dual with cloud STT sends two requests (up to 2× cost). | i18n キー `settings.stt_dual_cost_note`（カタログ整合テスト） |
@@ -70,6 +70,8 @@
 | D13 | ubiquitous | The labels passed on stop shall be the UI-language strings. | `App.svelte.test.ts` 停止時に UI 言語の話者ラベルを渡す |
 | D14 | ubiquitous | Stopping shall signal all sources before joining, so both tracks end at the same time. | 実機スモーク `record::tests::real_device_smoke_dual`（手動・#[ignore]） |
 | D15 | ubiquitous | Both tracks (16 kHz and saved original) shall start at recording start and have the same length; an empty track (no loopback packets because nothing played) shall become silence and be saved as 16 kHz mono silence (never an empty file). | `record::tests::finish_dual_returns_two_aligned_tracks` / `finish_dual_fills_empty_track_with_silence` |
+| D16 | unwanted | If one track's transcription fails and the other succeeds, then the system shall produce the transcript from the successful track and show a warning naming the failed side with its cause (`job-warning`, `E_DUAL_MIC_FAILED` / `E_DUAL_SYSTEM_FAILED`, ja/en/es/zh) (Decider 2026-12-30). | `dual_transcript::tests::combine_keeps_mic_result_when_system_fails` / `combine_keeps_system_result_when_mic_fails` / `lib::tests::dual_warning_names_the_failed_side` / `App.svelte.test.ts` 片方のトラックだけ失敗 |
+| D17 | unwanted | If no track succeeds (both fail, or one fails and the other was silent and not sent), then the job shall fail with the (mic-side first) error. | `dual_transcript::tests::combine_fails_only_when_no_track_succeeds` |
 
 ## BDD 例
 

@@ -199,6 +199,22 @@ describe("App.svelte 別トラック録音（ADR-0038）", () => {
     );
   });
 
+  it("片方のトラックだけ失敗したら、結果は出したうえで警告を表示する", async () => {
+    render(App);
+    await waitForListeners();
+    await emitJobCreated(78);
+    await emitEvent("job-warning", {
+      jobId: 78,
+      code: "E_DUAL_SYSTEM_FAILED",
+      cause: "E_UNKNOWN_X|boom",
+    });
+    await emitJobDone(78, "[自分] やあ");
+    const warn = await screen.findByTestId("job-warning");
+    expect(warn).toHaveTextContent("相手側（システム音）の文字起こしに失敗しました");
+    expect(warn).toHaveTextContent("boom");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("本文の [相手N] も話者名リネームの対象になる", async () => {
     render(App);
     await waitForListeners();
