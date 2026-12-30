@@ -101,6 +101,14 @@ jobs:
           "args=$arg" >> $env:GITHUB_OUTPUT
           Write-Host "features arg: $arg"
 
+      # sherpa-rs-sys(diarization)の build.rs は共有DLLを target/release/deps へコピーし、
+      # 親ディレクトリが無いと panic する(release.yml と同じ対策 / #803)。
+      - name: Pre-create cargo deps dir for sherpa-rs DLL copy
+        shell: bash
+        run: |
+          mkdir -p src-tauri/target/release/deps
+          echo "SHERPA_BUILD_DEBUG=1" >> "$GITHUB_ENV"
+
       - name: Build Windows installer (bundle)
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
