@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { detectSpeakers, buildSpeakerRenames } from "./speakers";
+import { detectSpeakers, buildSpeakerRenames, detectAllSpeakers } from "./speakers";
 import { applyCorrections } from "./corrections";
 
 describe("detectSpeakers", () => {
@@ -45,5 +45,21 @@ describe("buildSpeakerRenames", () => {
     const { text: out, applied } = applyCorrections(text, corr);
     expect(out).toBe("[田中] やあ\n[佐藤] どうも\n[田中] またね");
     expect(applied).toBe(2);
+  });
+});
+
+describe("detectAllSpeakers（別トラック録音の相手ラベルも検出 / ADR-0038）", () => {
+  it("[話者N] と [相手N] を接頭辞ごとに番号順で並べる", () => {
+    const t = "[相手2] b\n[自分] x\n[相手1] a\n[話者1] c";
+    expect(detectAllSpeakers(t, ["話者", "相手"])).toEqual(["話者1", "相手1", "相手2"]);
+  });
+  it("接頭辞に空白を含む言語（Other 1）も検出する", () => {
+    expect(detectAllSpeakers("[Other 1] hi\n[Me] yo\n[Other 2] hey", ["Other "])).toEqual([
+      "Other 1",
+      "Other 2",
+    ]);
+  });
+  it("空・重複の接頭辞は無視する", () => {
+    expect(detectAllSpeakers("[相手1] a", ["", "相手", "相手"])).toEqual(["相手1"]);
   });
 });

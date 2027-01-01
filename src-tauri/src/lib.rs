@@ -11,11 +11,15 @@ pub mod aws_sign;
 // 安定エラーコード（#462 i18n Phase2）。ユーザー向けエラーの SSOT。
 pub mod errcode;
 pub mod model;
+// 録音キャプチャ基盤（タイムライン・再接続・ライブ監視 / ADR-0038）。
+pub mod capture;
 pub mod record;
 pub mod refine;
 pub mod stt;
 // 話者特定（S2.5 / ADR-0031）。純ロジックは常時。実推論は `diarization` feature 配下。
 pub mod diarize;
+// 別トラック録音（dual）の統合・エコー除去（ADR-0038）。純ロジック。
+pub mod dual_transcript;
 // 保管庫エントリの一覧・解析（S4.3 Phase1: アプリ内の横断導線）。
 pub mod vault;
 // 保管庫ドキュメントの本文組み立て・命名(#392 / DDD: lib.rs から抽出)。
@@ -375,13 +379,15 @@ fn transcribe_blocking<R: tauri::Runtime>(
     transcribe_blocking_with_diarize(app, job_id, audio, timestamps, None)
 }
 
-fn transcribe_blocking_with_diarize<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    job_id: Option<job::JobId>,
-    audio: &[f32],
-    timestamps: bool,
-    diarize_override: Option<bool>,
-) -> Result<String, String> {
+/// 文字起こしの実行環境（設定・プロバイダ・ローカルモデル）を解決する。ローカルは初回にモデルを取得する。
+struct SttRuntime {
+    stt: SttSettings,
+    provider: String,
+    is_cloud: bool,
+    model_path: std::path::PathBuf,
+}
+
+fn resolve_stt_runtime<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<SttRuntime, String> {
     // STT設定を解決（S2.4）。既定はローカル whisper（プライバシー）。
     let stt = current_stt_settings(app);
     let provider = if stt.provider.trim().is_empty() {
@@ -417,59 +423,71 @@ fn transcribe_blocking_with_diarize<R: tauri::Runtime>(
             errcode::S_TRANSCRIBING
         },
     );
-    let app_p = app.clone();
-    let app_s = app.clone();
-    // STTエンジンを解決して文字起こし（S2.3抽象 / S2.4でクラウド）。
-    // GPU実行(ADR-0028): Vulkan変種かつ起動時にVulkanデバイスを検出でき、ユーザーが無効化していないとき。
-    let use_gpu = !stt.disable_gpu && gpu_backend_available();
-    // 話者特定(S2.5 / ADR-0031): 有効かつローカルのとき、事前に話者区間を解決してから文字起こしへ渡す。
-    // 失敗（モデル/DLL未取得・初期化失敗）はラベル無し文字起こしへフォールバック＝クラッシュさせない(R5)。
-    let enable_diarize = diarize_override.unwrap_or(stt.diarize);
-    let speaker_turns = if !is_cloud && enable_diarize {
-        resolve_speaker_turns(app, audio)
-    } else {
-        Vec::new()
-    };
-    let engine = stt::engine_for(stt::SttConfig {
+    Ok(SttRuntime {
+        stt,
         provider,
-        model: stt.model,
-        api_key: stt.api_key,
+        is_cloud,
         model_path,
+    })
+}
+
+/// 解決済みの実行環境からエンジンを作る（S2.3抽象 / S2.4でクラウド）。
+fn make_engine(rt: &SttRuntime, speaker_turns: Vec<diarize::SpeakerSegment>) -> Box<dyn stt::TranscriptionEngine> {
+    // GPU実行(ADR-0028): Vulkan変種かつ起動時にVulkanデバイスを検出でき、ユーザーが無効化していないとき。
+    let use_gpu = !rt.stt.disable_gpu && gpu_backend_available();
+    stt::engine_for(stt::SttConfig {
+        provider: rt.provider.clone(),
+        model: rt.stt.model.clone(),
+        api_key: rt.stt.api_key.clone(),
+        model_path: rt.model_path.clone(),
         use_gpu,
         speaker_turns,
-    });
-    let text = engine.transcribe(
-        audio,
-        Some("ja"),
-        timestamps,
-        Box::new(move |pct| {
-            let _ = app_p.emit("progress", pct);
-            // job_id 付き進捗（マルチジョブUI / ADR-0026）。0-100 にクランプ。
-            if let Some(jid) = job_id {
-                let _ = app_p.emit(
-                    "job-progress",
-                    JobProgress {
-                        job_id: jid,
-                        progress: pct.clamp(0, 100) as u8,
-                    },
-                );
-            }
-        }),
-        Box::new(move |seg| {
-            let _ = app_s.emit("segment", seg.clone());
-            if let Some(jid) = job_id {
-                let _ = app_s.emit("job-segment", JobSegment { job_id: jid, text: seg });
-            }
-        }),
-    )?;
+    })
+}
 
-    // 文字起こしテキストの保存は設定(keep_text)に従う。空(文字起こし対象なし)は保存しない。
+/// 進捗コールバック（全体の [base, base+span] へ写像して progress / job-progress へ流す）。
+fn progress_sink<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    job_id: Option<job::JobId>,
+    base: i32,
+    span: i32,
+) -> Box<dyn FnMut(i32) + Send> {
+    let app_p = app.clone();
+    Box::new(move |pct| {
+        let pct = base + pct.clamp(0, 100) * span / 100;
+        let _ = app_p.emit("progress", pct);
+        // job_id 付き進捗（マルチジョブUI / ADR-0026）。0-100 にクランプ。
+        if let Some(jid) = job_id {
+            let _ = app_p.emit(
+                "job-progress",
+                JobProgress {
+                    job_id: jid,
+                    progress: pct.clamp(0, 100) as u8,
+                },
+            );
+        }
+    })
+}
+
+/// 確定セグメントの逐次通知（プレビュー）。
+fn segment_sink<R: tauri::Runtime>(app: &tauri::AppHandle<R>, job_id: Option<job::JobId>) -> Box<dyn FnMut(String) + Send> {
+    let app_s = app.clone();
+    Box::new(move |seg| {
+        let _ = app_s.emit("segment", seg.clone());
+        if let Some(jid) = job_id {
+            let _ = app_s.emit("job-segment", JobSegment { job_id: jid, text: seg });
+        }
+    })
+}
+
+/// 文字起こしテキストを（設定 keep_text に従い）保存し、完了を通知する。空は保存しない。
+fn finish_transcript<R: tauri::Runtime>(app: &tauri::AppHandle<R>, text: &str) {
     let settings = current_settings(app);
     if settings.keep_text && !text.trim().is_empty() {
         if let Ok(dir) = resolve_save_dir(&settings) {
             let _ = save_document(
                 &dir,
-                &text,
+                text,
                 &settings.output_format,
                 &DocMeta {
                     kind: "transcript",
@@ -482,6 +500,78 @@ fn transcribe_blocking_with_diarize<R: tauri::Runtime>(
     }
     let _ = app.emit("status", "");
     let _ = app.emit("progress", 100);
+}
+
+fn transcribe_blocking_with_diarize<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    job_id: Option<job::JobId>,
+    audio: &[f32],
+    timestamps: bool,
+    diarize_override: Option<bool>,
+) -> Result<String, String> {
+    let rt = resolve_stt_runtime(app)?;
+    // 話者特定(S2.5 / ADR-0031): 有効かつローカルのとき、事前に話者区間を解決してから文字起こしへ渡す。
+    // 失敗（モデル/DLL未取得・初期化失敗）はラベル無し文字起こしへフォールバック＝クラッシュさせない(R5)。
+    let enable_diarize = diarize_override.unwrap_or(rt.stt.diarize);
+    let speaker_turns = if !rt.is_cloud && enable_diarize {
+        resolve_speaker_turns(app, audio)
+    } else {
+        Vec::new()
+    };
+    let engine = make_engine(&rt, speaker_turns);
+    let text = engine.transcribe(
+        audio,
+        Some("ja"),
+        timestamps,
+        progress_sink(app, job_id, 0, 100),
+        segment_sink(app, job_id),
+    )?;
+    finish_transcript(app, &text);
+    Ok(text)
+}
+
+/// 別トラック録音（dual）の文字起こし（ADR-0038 決定1・2・6）。
+/// トラックごとに区間で文字起こしし（無音トラックは飛ばす）、システムトラックだけ話者特定、
+/// マイク側のエコーを除き、1 本の時系列トランスクリプトへ統合する。
+/// 話者特定は「話者を区別する」設定に従う（オフ・使えないときは `[相手]` 1 種）。
+/// 片方のトラックだけ失敗したら、もう片方で結果を作り `job-warning` で知らせる（両方失敗でエラー）。
+fn transcribe_dual_blocking<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    job_id: Option<job::JobId>,
+    dual: &DualWork,
+    timestamps: bool,
+) -> Result<String, String> {
+    let mic_active = !dual_transcript::is_effectively_silent(&dual.mic);
+    let sys_active = !dual_transcript::is_effectively_silent(&dual.system);
+    if !mic_active && !sys_active {
+        let _ = app.emit("status", "");
+        return Ok(String::new());
+    }
+    let rt = resolve_stt_runtime(app)?;
+    let engine = make_engine(&rt, Vec::new());
+    let n = i32::from(mic_active) + i32::from(sys_active);
+    let span = 100 / n;
+    // 片方が失敗してももう片方は続ける（Decider 2026-12-30）。両方だめなときだけ combine がエラーにする。
+    let mic = mic_active.then(|| {
+        engine.transcribe_segments(&dual.mic, Some("ja"), progress_sink(app, job_id, 0, span), segment_sink(app, job_id))
+    });
+    let sys_base = if mic_active { span } else { 0 };
+    let system = sys_active.then(|| {
+        engine.transcribe_segments(
+            &dual.system,
+            Some("ja"),
+            progress_sink(app, job_id, sys_base, span),
+            segment_sink(app, job_id),
+        )
+    });
+    // 話者特定は「話者を区別する」設定に従う（Decider 2026-12-30）。オフなら呼ばない＝データの DL も起きない。
+    let diarize = rt.stt.diarize.then_some(|| resolve_speaker_turns(app, &dual.system));
+    let combined = dual_transcript::combine(mic, system, diarize)?;
+    if let Some(w) = job_id.and_then(|jid| dual_warning(jid, combined.failed.clone())) {
+        let _ = app.emit("job-warning", w);
+    }
+    let text = dual_transcript::format_lines(&combined.lines, &dual.labels, timestamps);
+    finish_transcript(app, &text);
     Ok(text)
 }
 
@@ -501,6 +591,17 @@ struct PendingWork {
     sample_rate: u32,
     channels: u16,
     timestamps: bool,
+    /// 別トラック録音（dual / ADR-0038）なら Some。このとき `audio`/`raw` は空。
+    dual: Option<DualWork>,
+}
+
+/// 別トラック録音のジョブ入力（2 本は同じ時間軸の 16k mono）。
+struct DualWork {
+    mic: Vec<f32>,
+    system: Vec<f32>,
+    mic_raw: Option<record::RawAudio>,
+    system_raw: Option<record::RawAudio>,
+    labels: dual_transcript::TrackLabels,
 }
 
 /// ジョブ実行状態（Tauri 管理状態）。純粋な状態機械 job::JobQueue に加え、
@@ -536,6 +637,25 @@ impl JobExec {
 struct JobProgress {
     job_id: job::JobId,
     progress: u8,
+}
+
+/// 別トラック録音で片方のトラックだけ失敗したときの警告（`job-warning` イベント）。
+/// `code` は失敗した側（E_DUAL_MIC_FAILED / E_DUAL_SYSTEM_FAILED）、`cause` はその原因のエラー。
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JobWarning {
+    job_id: job::JobId,
+    code: &'static str,
+    cause: String,
+}
+
+fn dual_warning(job_id: job::JobId, failed: Option<(dual_transcript::FailedTrack, String)>) -> Option<JobWarning> {
+    let (track, cause) = failed?;
+    let code = match track {
+        dual_transcript::FailedTrack::Mic => errcode::E_DUAL_MIC_FAILED,
+        dual_transcript::FailedTrack::System => errcode::E_DUAL_SYSTEM_FAILED,
+    };
+    Some(JobWarning { job_id, code, cause })
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -574,16 +694,38 @@ fn save_audio_work(
     work: &PendingWork,
     stem: &str,
 ) -> Result<std::path::PathBuf, String> {
+    if let Some(d) = work.dual.as_ref() {
+        // 別トラック: 2 ファイル（-mic / -system）。再文字起こしできるよう混ぜない（ADR-0038 決定5）。
+        // 戻り値はマイク側のパス（保存済みかの判定にのみ使う）。
+        let mic = save_track(settings, d.mic_raw.as_ref(), &d.mic, &format!("{stem}-mic"))?;
+        save_track(settings, d.system_raw.as_ref(), &d.system, &format!("{stem}-system"))?;
+        return Ok(mic);
+    }
+    let raw = work.raw.as_ref().map(|samples| record::RawAudio {
+        samples: samples.clone(),
+        sample_rate: work.sample_rate,
+        channels: work.channels,
+    });
+    save_track(settings, raw.as_ref(), &work.audio, stem)
+}
+
+/// 1 トラックを保存する。原音があれば設定の形式（opus/wav）、無ければ 16kHz mono WAV（救済）。
+fn save_track(
+    settings: &SaveSettings,
+    raw: Option<&record::RawAudio>,
+    mono16k: &[f32],
+    stem: &str,
+) -> Result<std::path::PathBuf, String> {
     let dir = resolve_save_dir(settings)?;
-    if let Some(raw) = work.raw.as_deref() {
+    if let Some(r) = raw {
         if settings.audio_format == "opus" {
-            audio_save::save_opus(raw, work.sample_rate, work.channels, &dir, stem)
+            audio_save::save_opus(&r.samples, r.sample_rate, r.channels, &dir, stem)
         } else {
-            audio_save::save_wav(raw, work.sample_rate, work.channels, &dir, stem)
+            audio_save::save_wav(&r.samples, r.sample_rate, r.channels, &dir, stem)
         }
     } else {
         // 原音が未保持の場合でも、文字起こし用の 16kHz mono 音声から WAV を生成・保存する
-        audio_save::save_wav(&work.audio, stt::WHISPER_SR as u32, 1, &dir, stem)
+        audio_save::save_wav(mono16k, stt::WHISPER_SR, 1, &dir, stem)
     }
 }
 
@@ -615,7 +757,10 @@ fn run_job<R: tauri::Runtime>(
     }
 
     // 2. 文字起こしを実行
-    let transcribe_res = transcribe_blocking(app, Some(job_id), &work.audio, work.timestamps);
+    let transcribe_res = match work.dual.as_ref() {
+        Some(d) => transcribe_dual_blocking(app, Some(job_id), d, work.timestamps),
+        None => transcribe_blocking(app, Some(job_id), &work.audio, work.timestamps),
+    };
 
     match transcribe_res {
         Ok(text) => {
@@ -981,12 +1126,35 @@ fn stt_backend() -> SttBackendInfo {
     }
 }
 
+/// 別トラック録音（dual）の話者ラベル（UI 言語の文字列 / ADR-0038 決定1）。未指定は日本語。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrackLabelsArg {
+    me: Option<String>,
+    other: Option<String>,
+    other_prefix: Option<String>,
+}
+
+impl TrackLabelsArg {
+    fn into_labels(self) -> dual_transcript::TrackLabels {
+        let d = dual_transcript::TrackLabels::default();
+        let pick = |v: Option<String>, def: String| v.filter(|s| !s.trim().is_empty()).unwrap_or(def);
+        dual_transcript::TrackLabels {
+            me: pick(self.me, d.me),
+            other: pick(self.other, d.other),
+            other_prefix: pick(self.other_prefix, d.other_prefix),
+        }
+    }
+}
+
 /// マイク録音を開始する（S1.1/S1.2/S1.3）。
 /// kind="loopback" なら出力デバイスのシステム音、それ以外はマイク入力。
 /// device は入力=デバイス名 / ループバック=レンダーデバイスID（無ければ既定にフォールバック）。
 /// E2E(QUICKSCRIBE_E2E=1)時は実マイク無しでもUIトグルを成立させるため何もしない。
+/// 録音中は約100msごとに `rec-monitor` イベントで各ソースのレベル・デバイス名・状態を送る（ADR-0038）。
 #[tauri::command]
-fn start_recording(
+fn start_recording<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: tauri::State<'_, record::RecorderState>,
     device: Option<String>,
     kind: Option<String>,
@@ -1001,7 +1169,10 @@ fn start_recording(
     if cur.is_some() {
         return Err(errcode::E_ALREADY_RECORDING.into());
     }
-    *cur = Some(record::start(device, kind)?);
+    let sink: capture::monitor::MonitorSink = std::sync::Arc::new(move |snap| {
+        let _ = app.emit("rec-monitor", snap);
+    });
+    *cur = Some(record::start(device, kind, Some(sink))?);
     Ok(())
 }
 
@@ -1012,6 +1183,7 @@ async fn stop_recording<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: tauri::State<'_, record::RecorderState>,
     timestamps: bool,
+    labels: Option<TrackLabelsArg>,
 ) -> Result<(), String> {
     if std::env::var("QUICKSCRIBE_E2E").is_ok() {
         return Ok(());
@@ -1031,18 +1203,30 @@ async fn stop_recording<R: tauri::Runtime>(
     } else {
         record::KeepRaw::No
     };
-    let recorded = recording.finish(keep_raw)?;
-    if recorded.mono16k.is_empty() {
+    let mut recorded = recording.finish(keep_raw)?;
+    let dual = recorded.dual.take().map(|d| DualWork {
+        mic: d.mic16k,
+        system: d.system16k,
+        mic_raw: d.mic_raw,
+        system_raw: d.system_raw,
+        labels: labels.map(TrackLabelsArg::into_labels).unwrap_or_default(),
+    });
+    // 音声長（秒）＝行ラベル/ETA の目安。16kHz mono 前提。dual は長い方のトラック。
+    let samples = match dual.as_ref() {
+        Some(d) => d.mic.len().max(d.system.len()),
+        None => recorded.mono16k.len(),
+    };
+    if samples == 0 {
         return Err(errcode::E_EMPTY_RECORDING.into());
     }
-    // 音声長（秒）＝行ラベル/ETA の目安。16kHz mono 前提。
-    let duration_secs = recorded.mono16k.len() as f64 / stt::WHISPER_SR as f64;
+    let duration_secs = samples as f64 / stt::WHISPER_SR as f64;
     let work = PendingWork {
         audio: recorded.mono16k,
         raw: recorded.raw,
         sample_rate: recorded.sample_rate,
         channels: recorded.channels,
         timestamps,
+        dual,
     };
 
     // ジョブを発番して逐次キューへ即投入し、stop は即返る（取りこぼさない / ADR-0026）。
@@ -1772,11 +1956,12 @@ mod tests {
     fn start_stop_recording_e2e_mode_short_circuits() {
         let app = mock_app();
         let _g = set_envs(&[("QUICKSCRIBE_E2E", "1")]);
-        assert!(start_recording(app.state(), None, None).is_ok());
+        assert!(start_recording(app.handle().clone(), app.state(), None, None).is_ok());
         assert!(tauri::async_runtime::block_on(stop_recording(
             app.handle().clone(),
             app.state(),
-            false
+            false,
+            None
         ))
         .is_ok());
     }
@@ -1788,7 +1973,7 @@ mod tests {
         // 録音中の状態を偽キャプチャで再現 → 二重開始は安定コードで拒否。
         *app.state::<record::RecorderState>().current.lock().unwrap() =
             Some(record::test_recording(vec![(vec![0.0; 16], 16000, 1)]));
-        let err = start_recording(app.state(), None, None).unwrap_err();
+        let err = start_recording(app.handle().clone(), app.state(), None, None).unwrap_err();
         assert_eq!(err, errcode::E_ALREADY_RECORDING);
     }
 
@@ -1801,6 +1986,7 @@ mod tests {
             app.handle().clone(),
             app.state(),
             false,
+            None,
         ))
         .unwrap_err();
         assert_eq!(err, errcode::E_NOT_RECORDING);
@@ -1811,6 +1997,7 @@ mod tests {
             app.handle().clone(),
             app.state(),
             false,
+            None,
         ))
         .unwrap_err();
         assert_eq!(err, errcode::E_EMPTY_RECORDING);
@@ -1840,7 +2027,7 @@ mod tests {
             .unwrap();
         *app.state::<record::RecorderState>().current.lock().unwrap() =
             Some(record::test_recording(vec![(vec![0.2; 3200], 16000, 1)]));
-        tauri::async_runtime::block_on(stop_recording(app.handle().clone(), app.state(), false))
+        tauri::async_runtime::block_on(stop_recording(app.handle().clone(), app.state(), false, None))
             .unwrap();
         assert!(
             wait_for_file(&dir, |n| n.contains("-transcript-") && n.ends_with(".txt")),
@@ -1850,6 +2037,80 @@ mod tests {
             wait_for_file(&dir, |n| n.starts_with("rec-") && n.ends_with(".opus")),
             "録音音声が opus で保存される"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 別トラック録音（ADR-0038）のテスト用: Gemini モックと保存先を用意し、dual 録音を停止して
+    /// 保存された文字起こし本文・受信リクエスト数を返す。
+    fn run_dual_stop(name: &str, mic: Vec<f32>, system: Vec<f32>, labels: Option<TrackLabelsArg>) -> (String, usize, std::path::PathBuf) {
+        use crate::capture::timeline::Segment;
+        let (base, seen) = serve(vec![Route::json(
+            "gemini-transcribe-1:generateContent",
+            200,
+            r#"{"candidates":[{"content":{"parts":[{"audioTranscription":{"text":"こんにちは。","words":[{"word":"こんにちは。","startOffset":"0.05s","endOffset":"0.15s"}]}}]}}]}"#,
+        )]);
+        let app = mock_app();
+        let dir = tmp_dir(name);
+        let _g = env_scope(&[("QS_TEST_GEMINI_STT_BASE", base.as_str())], &["QUICKSCRIBE_E2E"]);
+        set_save_settings(app.state(), Some(dir.to_string_lossy().into_owned()), true, "opus".into(), true, Some("txt".into()))
+            .unwrap();
+        set_stt_settings(app.state(), "gemini".into(), "".into(), "gk".into(), None, None).unwrap();
+        let seg = |samples| vec![Segment { start_ms: 0.0, sample_rate: 16000, channels: 1, samples }];
+        *app.state::<record::RecorderState>().current.lock().unwrap() =
+            Some(record::test_recording_dual(seg(mic), seg(system)));
+        tauri::async_runtime::block_on(stop_recording(app.handle().clone(), app.state(), false, labels)).unwrap();
+        assert!(
+            wait_for_file(&dir, |n| n.contains("-transcript-") && n.ends_with(".txt")),
+            "統合した文字起こしが保存される"
+        );
+        let path = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.to_string_lossy().contains("-transcript-"))
+            .unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        let n = seen.lock().unwrap().len();
+        (text, n, dir)
+    }
+
+    #[test]
+    fn dual_warning_names_the_failed_side() {
+        use dual_transcript::FailedTrack;
+        assert_eq!(dual_warning(7, None), None);
+        let w = dual_warning(7, Some((FailedTrack::System, "E_GEMINI_HTTP|500".into()))).unwrap();
+        assert_eq!((w.job_id, w.code, w.cause.as_str()), (7, errcode::E_DUAL_SYSTEM_FAILED, "E_GEMINI_HTTP|500"));
+        let w = dual_warning(7, Some((FailedTrack::Mic, "x".into()))).unwrap();
+        assert_eq!(w.code, errcode::E_DUAL_MIC_FAILED);
+        assert!(errcode::ALL.contains(&errcode::E_DUAL_MIC_FAILED));
+        assert!(errcode::ALL.contains(&errcode::E_DUAL_SYSTEM_FAILED));
+    }
+
+    #[test]
+    fn stop_recording_dual_merges_tracks() {
+        // 両トラックに同じ発話（スピーカーのエコー相当）→ 2 回送信（費用 2 倍）、マイク側は除かれ相手だけ残る。
+        // 音声は 2 ファイルで保存される（ADR-0038 決定5）。ラベルは UI 言語の文字列（決定1）。
+        let labels = TrackLabelsArg {
+            me: Some("Me".into()),
+            other: Some("Other".into()),
+            other_prefix: Some("Other ".into()),
+        };
+        let (text, requests, dir) = run_dual_stop("dual-merge", vec![0.2; 3200], vec![0.2; 3200], Some(labels));
+        assert_eq!(requests, 2, "トラックごとに 1 リクエスト");
+        assert!(text.contains("[Other] こんにちは。"), "{text}");
+        assert!(!text.contains("[Me]"), "エコーはマイク側から除く: {text}");
+        assert!(wait_for_file(&dir, |n| n.starts_with("rec-") && n.ends_with("-mic.opus")));
+        assert!(wait_for_file(&dir, |n| n.starts_with("rec-") && n.ends_with("-system.opus")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_recording_dual_skips_silent_track() {
+        // システム音が無音 → 送信は 1 回だけ（無音の幻覚行・無駄な費用を避ける）。自分の行だけ（既定ラベル=日本語）。
+        let (text, requests, dir) = run_dual_stop("dual-silent", vec![0.2; 3200], vec![0.0; 3200], None);
+        assert_eq!(requests, 1);
+        assert!(text.contains("[自分] こんにちは。"), "{text}");
+        assert!(!text.contains("[相手]"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1879,7 +2140,7 @@ mod tests {
             .unwrap();
         *app.state::<record::RecorderState>().current.lock().unwrap() =
             Some(record::test_recording(vec![(vec![0.2; 3200], 16000, 1)]));
-        tauri::async_runtime::block_on(stop_recording(app.handle().clone(), app.state(), false))
+        tauri::async_runtime::block_on(stop_recording(app.handle().clone(), app.state(), false, None))
             .unwrap();
         // transcript の出現を待つことで、ジョブ完了後に音声の有無を判定できる。
         assert!(
@@ -1921,7 +2182,7 @@ mod tests {
             .unwrap();
         *app.state::<record::RecorderState>().current.lock().unwrap() =
             Some(record::test_recording(vec![(vec![0.2; 3200], 16000, 1)]));
-        tauri::async_runtime::block_on(stop_recording(app.handle().clone(), app.state(), false))
+        tauri::async_runtime::block_on(stop_recording(app.handle().clone(), app.state(), false, None))
             .unwrap();
         assert!(
             wait_for_file(&dir, |n| n.starts_with("rec-") && n.ends_with(".opus")),
@@ -1955,7 +2216,7 @@ mod tests {
             .unwrap();
         *app.state::<record::RecorderState>().current.lock().unwrap() =
             Some(record::test_recording(vec![(vec![0.2; 3200], 16000, 1)]));
-        tauri::async_runtime::block_on(stop_recording(app.handle().clone(), app.state(), false))
+        tauri::async_runtime::block_on(stop_recording(app.handle().clone(), app.state(), false, None))
             .unwrap();
         assert!(
             wait_for_file(&dir, |n| n.starts_with("rec-rescue-") && n.ends_with(".wav")),
@@ -1991,6 +2252,7 @@ mod tests {
                 sample_rate: 16000,
                 channels: 1,
                 timestamps: false,
+                dual: None,
             }
         }
         let mut ex = JobExec::default();
@@ -2038,7 +2300,7 @@ mod tests {
         for _ in 0..2 {
             *app.state::<record::RecorderState>().current.lock().unwrap() =
                 Some(record::test_recording(vec![(vec![0.2; 3200], 16000, 1)]));
-            tauri::async_runtime::block_on(stop_recording(app.handle().clone(), app.state(), false))
+            tauri::async_runtime::block_on(stop_recording(app.handle().clone(), app.state(), false, None))
                 .unwrap();
         }
         // 両ジョブの transcript が保存される（1件も失わない）。

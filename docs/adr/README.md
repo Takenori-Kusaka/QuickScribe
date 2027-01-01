@@ -41,3 +41,4 @@
 | [0035](0035-agent-session-concurrency-control.md) | エージェント並行セッションの排他（worktree 分離＋マシン単位 lock） | **Proposed** |
 | [0036](0036-gemini-transcribe-cloud-stt.md) | Gemini Transcribe をクラウドSTTに追加（ADR-0016 Phase C） | Accepted |
 | [0037](0037-stt-option-curation.md) | STT選択肢の精選（5軸・パレート） | Accepted |
+| [0038](0038-dual-track-recording-and-resilient-capture.md) | マイク／システム音の別トラック同時録音と、途切れない録音（ライブ監視・デバイス切替追従） | Accepted |
