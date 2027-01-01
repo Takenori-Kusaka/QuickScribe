@@ -42,7 +42,18 @@ describe("createUpdater", () => {
     expect(u.updateMsg).toBe("");
   });
 
-  it("更新ありは DL 進捗→ready、version を設定する", async () => {
+  it("更新ありは確認待ち(available)になり、同意前にはダウンロードもインストールもしない", async () => {
+    const downloadAndInstall = vi.fn();
+    checkMock.mockResolvedValueOnce({ version: "1.2.3", downloadAndInstall });
+    const u = createUpdater(t);
+    await u.checkForUpdate();
+    flushSync();
+    expect(u.updateVersion).toBe("1.2.3");
+    expect(u.updateState).toBe("available");
+    expect(downloadAndInstall).not.toHaveBeenCalled();
+  });
+
+  it("install は DL 進捗→ready、version を保つ", async () => {
     const update = {
       version: "1.2.3",
       downloadAndInstall: async (cb: (e: unknown) => void) => {
@@ -53,6 +64,7 @@ describe("createUpdater", () => {
     checkMock.mockResolvedValueOnce(update);
     const u = createUpdater(t);
     await u.checkForUpdate();
+    await u.install();
     flushSync();
     expect(u.updateVersion).toBe("1.2.3");
     expect(u.updatePct).toBe(50);
@@ -71,9 +83,44 @@ describe("createUpdater", () => {
     checkMock.mockResolvedValueOnce(update);
     const u = createUpdater(t);
     await u.checkForUpdate();
+    await u.install();
     flushSync();
     expect(u.updatePct).toBe(0);
     expect(u.updateState).toBe("ready");
+  });
+
+  it("install 失敗は available に戻り install_failed を出す", async () => {
+    const update = {
+      version: "1.2.3",
+      downloadAndInstall: async () => {
+        throw new Error("sig");
+      },
+    };
+    checkMock.mockResolvedValueOnce(update);
+    const u = createUpdater(t);
+    await u.checkForUpdate();
+    await u.install();
+    flushSync();
+    expect(u.updateState).toBe("available");
+    expect(u.updateMsg).toBe("update.install_failed");
+  });
+
+  it("install は確認待ちでないときは何もしない", async () => {
+    const u = createUpdater(t);
+    await u.install();
+    flushSync();
+    expect(u.updateState).toBe("idle");
+  });
+
+  it("dismiss は確認を閉じ、インストールしない", async () => {
+    const downloadAndInstall = vi.fn();
+    checkMock.mockResolvedValueOnce({ version: "1.2.3", downloadAndInstall });
+    const u = createUpdater(t);
+    await u.checkForUpdate();
+    u.dismiss();
+    flushSync();
+    expect(u.updateState).toBe("idle");
+    expect(downloadAndInstall).not.toHaveBeenCalled();
   });
 
   it("失敗(自動)はメッセージを出さない", async () => {

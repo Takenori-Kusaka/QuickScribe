@@ -261,7 +261,12 @@
     "latest": "Tienes la versión más reciente.",
     "check_failed": "Error al buscar actualizaciones: {detail}",
     "ready": "La versión {version} está lista.",
-    "restart": "Reiniciar para actualizar"
+    "restart": "Reiniciar para actualizar",
+    "available": "Hay una nueva versión {version} disponible. ¿Actualizar ahora?",
+    "install": "Actualizar",
+    "later": "Más tarde",
+    "busy_recording": "No se puede actualizar mientras se graba. Detén la grabación primero.",
+    "install_failed": "La actualización falló: {detail}"
   },
   "dialog": {
     "audio_files": "Archivos de audio",

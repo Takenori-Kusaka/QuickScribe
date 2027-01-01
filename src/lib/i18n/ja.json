@@ -261,7 +261,12 @@
     "latest": "お使いのバージョンは最新です。",
     "check_failed": "更新確認に失敗: {detail}",
     "ready": "新バージョン {version} の準備ができました。",
-    "restart": "再起動して更新"
+    "restart": "再起動して更新",
+    "available": "新しいバージョン {version} があります。更新しますか？",
+    "install": "更新する",
+    "later": "後で",
+    "busy_recording": "録音中は更新できません。録音を止めてから更新してください。",
+    "install_failed": "更新に失敗しました: {detail}"
   },
   "dialog": {
     "audio_files": "音声ファイル",
