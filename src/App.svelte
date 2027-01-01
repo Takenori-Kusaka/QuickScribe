@@ -1270,7 +1270,19 @@
       <p class="tagline">{$_("main.tagline")}</p>
     </header>
 
-    {#if updater.updateState === "downloading"}
+    {#if updater.updateState === "available"}
+      <div class="update-banner" role="alertdialog" aria-live="polite">
+        <span>{$_("update.available", { values: { version: updater.updateVersion } })}</span>
+        <button
+          class="btn-restart"
+          onclick={() => void updater.install()}
+          disabled={recording}
+          title={recording ? $_("update.busy_recording") : undefined}>{$_("update.install")}</button
+        >
+        <button class="btn small ghost" onclick={updater.dismiss}>{$_("update.later")}</button>
+      </div>
+      {#if updater.updateMsg}<p class="muted" role="status">{updater.updateMsg}</p>{/if}
+    {:else if updater.updateState === "downloading"}
       <div class="update-banner">
         <span class="spinner" aria-hidden="true"></span>
         {$_("update.downloading", {

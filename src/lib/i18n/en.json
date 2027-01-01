@@ -264,7 +264,12 @@
     "latest": "You are on the latest version.",
     "check_failed": "Update check failed: {detail}",
     "ready": "Version {version} is ready.",
-    "restart": "Restart to update"
+    "restart": "Restart to update",
+    "available": "A new version {version} is available. Update now?",
+    "install": "Update",
+    "later": "Later",
+    "busy_recording": "You can't update while recording. Stop recording first.",
+    "install_failed": "Update failed: {detail}"
   },
   "dialog": {
     "audio_files": "Audio files",

@@ -264,7 +264,12 @@
     "latest": "你使用的已是最新版本。",
     "check_failed": "检查更新失败：{detail}",
     "ready": "新版本 {version} 已准备就绪。",
-    "restart": "重启以更新"
+    "restart": "重启以更新",
+    "available": "有新版本 {version} 可用。现在更新吗？",
+    "install": "更新",
+    "later": "稍后",
+    "busy_recording": "录音期间无法更新。请先停止录音。",
+    "install_failed": "更新失败：{detail}"
   },
   "dialog": {
     "audio_files": "音频文件",
