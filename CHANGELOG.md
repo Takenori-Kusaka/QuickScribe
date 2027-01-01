@@ -5,6 +5,20 @@
 v0.6.4 以降は [release-please](https://github.com/googleapis/release-please) が
 Conventional Commits から自動生成します（#400）。以下は導入前の主な履歴の要約です。
 
+## [1.16.0](https://github.com/Takenori-Kusaka/QuickScribe/compare/v1.15.0...v1.16.0) (2027-01-01)
+
+
+### ✨ 新機能 / Features
+
+* **record:** dual-track recording, live input monitoring and device-switch recovery (ADR-0038) ([#811](https://github.com/Takenori-Kusaka/QuickScribe/issues/811), [#812](https://github.com/Takenori-Kusaka/QuickScribe/issues/812)) ([7a5f123](https://github.com/Takenori-Kusaka/QuickScribe/commit/7a5f123fe52c9854a98db2b0de8549944154def2))
+
+
+### 🐛 修正 / Bug Fixes
+
+* **ci:** pre-create deps dir for sherpa-rs DLL copy in test-build ([#815](https://github.com/Takenori-Kusaka/QuickScribe/issues/815)) ([cb1e8c0](https://github.com/Takenori-Kusaka/QuickScribe/commit/cb1e8c0d846a34817380b45a5e3fe7a6b3138dce))
+* **release:** repair Windows x64/ARM64 release builds on updated runner image ([#803](https://github.com/Takenori-Kusaka/QuickScribe/issues/803)) ([a235f3f](https://github.com/Takenori-Kusaka/QuickScribe/commit/a235f3f96bc3907430d31920f22e2761280d0a80))
+* **update:** ask before downloading and installing an update ([#819](https://github.com/Takenori-Kusaka/QuickScribe/issues/819)) ([0b811af](https://github.com/Takenori-Kusaka/QuickScribe/commit/0b811af3a8153735e1cc31a9a82c4bb7a279114f))
+
 ## [1.15.0](https://github.com/Takenori-Kusaka/QuickScribe/compare/v1.14.1...v1.15.0) (2026-12-21)
 
 
