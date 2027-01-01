@@ -194,7 +194,10 @@
     "backend_cpu": "CPU版",
     "backend_vulkan": "GPU版 Vulkan",
     "diarize": "話者を区別する",
-    "tip_diarize": "複数話者を検出して発言者ごとに区別します（初回に話者認識用データを取得）。会議やインタビューの録音向け。"
+    "tip_diarize": "複数話者を検出して発言者ごとに区別します（初回に話者認識用データを取得）。会議やインタビューの録音向け。",
+    "source_dual": "マイク＋システム音（別トラック・自分と相手を区別）",
+    "tip_record_source_dual": "「別トラック」は自分の声（マイク）と相手の声（システム音）を別々に録って文字起こしし、[自分] / [相手] を付けて 1 本にまとめます（「話者を区別する」がオンなら、相手が複数のとき [相手1] [相手2]…）。文字起こしは 2 本分かかり、クラウドの文字起こしでは費用が最大 2 倍です。ヘッドホンの利用をおすすめします。",
+    "stt_dual_cost_note": "録音ソースが「別トラック」の場合はマイクとシステム音を別々に送るため、クラウドの費用は最大 2 倍です（無音のトラックは送りません）。"
   },
   "speakers": {
     "rename_head": "話者名",
@@ -473,7 +476,10 @@
       "E_YTDLP_NOT_FOUND": "yt-dlp が見つかりませんでした。インストールされているか確認してください。",
       "E_YTDLP_DOWNLOAD": "yt-dlp のダウンロードに失敗しました: {detail}",
       "E_YTDLP_EXEC": "音声のダウンロードに失敗しました: {detail}",
-      "E_YTDLP_INVALID_URL": "無効な動画URLです。YouTube または Twitch のURLを指定してください: {detail}"
+      "E_YTDLP_INVALID_URL": "無効な動画URLです。YouTube または Twitch のURLを指定してください: {detail}",
+      "E_DUAL_UNSUPPORTED": "マイク＋システム音の別トラック録音はこのプラットフォームでは未対応です。",
+      "E_DUAL_MIC_FAILED": "自分側（マイク）の文字起こしに失敗しました。相手側の結果だけを表示しています。原因: {detail}",
+      "E_DUAL_SYSTEM_FAILED": "相手側（システム音）の文字起こしに失敗しました。自分側の結果だけを表示しています。原因: {detail}"
     },
     "unknown": "原因不明のエラーが発生しました。"
   },
@@ -493,5 +499,24 @@
     "no_speech": "発話なし",
     "show_all": "他 {n} 件を表示",
     "collapse": "折りたたむ"
+  },
+  "monitor": {
+    "title": "録音の入力",
+    "waiting": "入力を確認しています…",
+    "role_mic": "マイク",
+    "role_system": "システム音",
+    "status_ok": "OK",
+    "status_silent": "信号なし",
+    "status_reconnecting": "再接続中",
+    "status_lost": "見失い",
+    "warn_silent": "{source}: 信号がありません。ミュートや選んだデバイスを確認してください。",
+    "warn_reconnecting": "{source}: デバイスが切り替わったため再接続しています…（録音は続いています）",
+    "warn_lost": "{source}: デバイスが見つかりません。接続を確認してください（戻れば自動で再開します）。",
+    "headphones_hint": "ヘッドホンの利用をおすすめします。スピーカーだと相手の声がマイクにも入ります（重複は自動で取り除きますが完全ではありません）。"
+  },
+  "dual": {
+    "label_me": "自分",
+    "label_other": "相手",
+    "label_other_prefix": "相手"
   }
 }

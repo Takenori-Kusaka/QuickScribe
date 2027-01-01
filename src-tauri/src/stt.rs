@@ -141,6 +141,14 @@ pub fn resample_linear(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     out
 }
 
+/// 時刻つきの文字起こし区間（センチ秒・音声先頭基準）。別トラック録音の統合とエコー除去に使う（ADR-0038）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedSegment {
+    pub start_cs: i64,
+    pub end_cs: i64,
+    pub text: String,
+}
+
 /// whisperのセグメント時刻(センチ秒=1/100秒)を [HH:MM:SS] 文字列にする（純粋関数・テスト対象）。
 pub fn format_timestamp(centiseconds: i64) -> String {
     let total_secs = (centiseconds.max(0) / 100) as u64;
@@ -317,12 +325,66 @@ where
     P: FnMut(i32) + Send + 'static,
     S: FnMut(String) + Send + 'static,
 {
+    let segs = transcribe_whisper_segments(
+        model_path,
+        audio,
+        lang,
+        use_gpu,
+        speaker_turns,
+        on_progress,
+        on_segment,
+    )?;
+    Ok(format_whisper_segments(&segs, timestamps))
+}
+
+/// whisper の 1 区間（絶対時刻・センチ秒）。`label` は話者ラベル（話者特定 OFF なら空）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct WhisperSeg {
+    pub start_cs: i64,
+    pub end_cs: i64,
+    pub label: String,
+    pub text: String,
+}
+
+/// whisper 区間を本文へ整形する（従来の出力と同一: 時刻有無×話者有無の 4 通り）。
+/// - 時刻なし・話者なし: 区間を区切り無しで連結（日本語の文の流れを保つ）。
+/// - それ以外: 1 区間 1 行。時刻は `[HH:MM:SS]`、話者は `[話者N]` を行頭に付す。
+pub fn format_whisper_segments(segs: &[WhisperSeg], timestamps: bool) -> String {
+    let mut text = String::new();
+    for s in segs {
+        match (timestamps, s.label.is_empty()) {
+            (true, true) => text.push_str(&format!("[{}] {}\n", format_timestamp(s.start_cs), s.text)),
+            (true, false) => {
+                text.push_str(&format!("[{}]{} {}\n", format_timestamp(s.start_cs), s.label, s.text))
+            }
+            (false, true) => text.push_str(&s.text),
+            (false, false) => text.push_str(&format!("{} {}\n", s.label, s.text)),
+        }
+    }
+    text.trim().to_string()
+}
+
+/// whisper.cpp で文字起こしし、区間（絶対時刻つき）を返す。整形前の共通処理（ADR-0038 で区間を直接使う）。
+#[allow(clippy::too_many_arguments)]
+pub fn transcribe_whisper_segments<P, S>(
+    model_path: &Path,
+    audio: &[f32],
+    lang: Option<&str>,
+    use_gpu: bool,
+    speaker_turns: &[crate::diarize::SpeakerSegment],
+    on_progress: P,
+    on_segment: S,
+) -> Result<Vec<WhisperSeg>, String>
+where
+    P: FnMut(i32) + Send + 'static,
+    S: FnMut(String) + Send + 'static,
+{
     let model = model_path.to_str().ok_or(crate::errcode::E_STT_MODEL_PATH)?;
     // #600 根治: 長尺を chunk_secs 未満に分割し個別デコードする。whisper.cpp の sequential seek が
     // 長尺で末尾を落とす構造的問題を回避する（短尺は単一チャンク＝従来動作で無回帰）。
     let chunks = chunk_plan(audio.len(), WHISPER_SR, CHUNK_SECS, OVERLAP_SECS);
     if chunks.is_empty() {
-        return Ok(String::new());
+        return Ok(Vec::new());
     }
     let n_chunks = chunks.len();
     let threads = num_cpus::get_physical().max(1) as i32;
@@ -367,7 +429,7 @@ where
                 return Err(crate::errcode::ec(crate::errcode::E_STT_MODEL_LOAD, e));
             }
         };
-        let mut text = String::new();
+        let mut segs_out: Vec<WhisperSeg> = Vec::new();
         // 採用済みセグメント本文の連結（タイムスタンプ/話者ラベルを含まない）。チャンク境界の重複除去用。
         let mut plain = String::new();
         // 1チャンクのデコード失敗で全体(=他チャンクの成功分)を捨てないための直近エラー保持。
@@ -473,15 +535,13 @@ where
                 } else {
                     format!("{label} {seg}")
                 });
-                match (timestamps, label.is_empty()) {
-                    // 絶対時刻を行頭に付与。AI整形が時間関係を解釈できる。
-                    (true, true) => text.push_str(&format!("[{}] {}\n", format_timestamp(abs_t0), seg)),
-                    (true, false) => {
-                        text.push_str(&format!("[{}]{} {}\n", format_timestamp(abs_t0), label, seg))
-                    }
-                    (false, true) => text.push_str(seg),
-                    (false, false) => text.push_str(&format!("{label} {seg}\n")),
-                }
+                // 絶対時刻つきで保持し、整形は format_whisper_segments に任せる（区間を直接使う呼び出しもある）。
+                segs_out.push(WhisperSeg {
+                    start_cs: abs_t0,
+                    end_cs: spec.offset_cs + t1_local,
+                    label,
+                    text: seg.to_string(),
+                });
             }
         }
 
@@ -493,14 +553,13 @@ where
         if let Ok(mut f) = progress.lock() {
             f(100);
         }
-        let out = text.trim().to_string();
-        // 結果が空でどこかのチャンクが失敗していたら、その失敗を返す。発話が無く自然に空なら Ok("")。
-        if out.is_empty() {
+        // 結果が空でどこかのチャンクが失敗していたら、その失敗を返す。発話が無く自然に空なら Ok(空)。
+        if segs_out.is_empty() {
             if let Some(e) = last_err {
                 return Err(e);
             }
         }
-        return Ok(out);
+        return Ok(segs_out);
     }
     unreachable!("gpu_attempts は常に1要素以上")
 }
@@ -522,6 +581,16 @@ pub trait TranscriptionEngine {
         on_progress: Box<dyn FnMut(i32) + Send>,
         on_segment: Box<dyn FnMut(String) + Send>,
     ) -> Result<String, String>;
+
+    /// 区間（開始/終了センチ秒・本文）で返す。別トラック録音の統合・エコー除去に使う（ADR-0038）。
+    /// 話者ラベルは付けない（統合側でシステムトラックにだけ話者を割り当てる）。
+    fn transcribe_segments(
+        &self,
+        audio: &[f32],
+        lang: Option<&str>,
+        on_progress: Box<dyn FnMut(i32) + Send>,
+        on_segment: Box<dyn FnMut(String) + Send>,
+    ) -> Result<Vec<TimedSegment>, String>;
 }
 
 /// ureq3のPOST応答をJSONにし、非2xxは状態と短い詳細でErrにする共通処理。
@@ -667,15 +736,93 @@ pub(crate) fn gemini_response_text(v: &serde_json::Value, timestamps: bool) -> S
     lines.join("\n")
 }
 
-impl TranscriptionEngine for GeminiSttEngine {
-    fn transcribe(
+/// 応答から区間（センチ秒）を作る（ADR-0038）。単語タイムスタンプがあれば文末（。？！?!）で区切り、
+/// 開始=最初の単語の startOffset、終了=最後の単語の endOffset（無ければ次区間の開始、最後は音声長）。
+/// 単語が無い part は音声全体（0〜`total_cs`）の 1 区間にする。
+pub(crate) fn gemini_response_segments(v: &serde_json::Value, total_cs: i64) -> Vec<TimedSegment> {
+    let parts = v
+        .pointer("/candidates/0/content/parts")
+        .and_then(|p| p.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let cs = |w: &serde_json::Value, key: &str| {
+        w.get(key)
+            .and_then(|x| x.as_str())
+            .and_then(parse_offset_secs)
+            .map(|s| (s * 100.0).round() as i64)
+    };
+    // (start, end（不明なら None）, text)
+    let mut raw: Vec<(i64, Option<i64>, String)> = Vec::new();
+    for part in &parts {
+        let at = part.get("audioTranscription");
+        let text = at
+            .and_then(|a| a.get("text"))
+            .or_else(|| part.get("text"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        match at.and_then(|a| a.get("words")).and_then(|w| w.as_array()) {
+            Some(ws) if !ws.is_empty() => {
+                let mut cur = String::new();
+                let mut start: Option<i64> = None;
+                let mut end: Option<i64> = None;
+                for w in ws {
+                    let word = w.get("word").and_then(|x| x.as_str()).unwrap_or("");
+                    if word.is_empty() {
+                        continue;
+                    }
+                    if start.is_none() {
+                        start = cs(w, "startOffset");
+                    }
+                    end = cs(w, "endOffset");
+                    if cur.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
+                        && word.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+                    {
+                        cur.push(' ');
+                    }
+                    cur.push_str(word);
+                    if word.ends_with(['。', '？', '！', '?', '!']) {
+                        raw.push((start.unwrap_or(0), end, cur.trim().to_string()));
+                        cur.clear();
+                        start = None;
+                        end = None;
+                    }
+                }
+                if !cur.trim().is_empty() {
+                    raw.push((start.unwrap_or(0), end, cur.trim().to_string()));
+                }
+            }
+            _ => {
+                if !text.is_empty() {
+                    raw.push((0, Some(total_cs), text));
+                }
+            }
+        }
+    }
+    let starts: Vec<i64> = raw.iter().map(|r| r.0).collect();
+    raw.into_iter()
+        .enumerate()
+        .map(|(i, (start_cs, end, text))| {
+            let next = starts.get(i + 1).copied().filter(|&n| n > start_cs).unwrap_or(total_cs);
+            TimedSegment {
+                start_cs,
+                end_cs: end.unwrap_or(next).max(start_cs),
+                text,
+            }
+        })
+        .collect()
+}
+
+impl GeminiSttEngine {
+    /// 音声を Opus 化して generateContent を呼び、応答 JSON を返す（transcribe / transcribe_segments 共通）。
+    fn request(
         &self,
         audio: &[f32],
         lang: Option<&str>,
         timestamps: bool,
-        mut on_progress: Box<dyn FnMut(i32) + Send>,
-        mut on_segment: Box<dyn FnMut(String) + Send>,
-    ) -> Result<String, String> {
+        on_progress: &mut dyn FnMut(i32),
+    ) -> Result<serde_json::Value, String> {
         if self.api_key.trim().is_empty() {
             return Err(crate::errcode::E_CLOUD_STT_NO_KEY.into());
         }
@@ -698,7 +845,7 @@ impl TranscriptionEngine for GeminiSttEngine {
         on_progress(30);
         let payload = serde_json::to_vec(&body).map_err(|e| crate::errcode::ec(crate::errcode::E_CLOUD_STT_PARSE, e))?;
         let agent = crate::proxy::build_agent_for_url(&url);
-        let json = read_json_response(
+        read_json_response(
             agent
                 .post(&url)
                 .config()
@@ -707,13 +854,44 @@ impl TranscriptionEngine for GeminiSttEngine {
                 .header("x-goog-api-key", self.api_key.trim())
                 .header("Content-Type", "application/json")
                 .send(&payload[..]),
-        )?;
+        )
+    }
+}
+
+impl TranscriptionEngine for GeminiSttEngine {
+    fn transcribe(
+        &self,
+        audio: &[f32],
+        lang: Option<&str>,
+        timestamps: bool,
+        mut on_progress: Box<dyn FnMut(i32) + Send>,
+        mut on_segment: Box<dyn FnMut(String) + Send>,
+    ) -> Result<String, String> {
+        let json = self.request(audio, lang, timestamps, &mut *on_progress)?;
         let text = gemini_response_text(&json, timestamps);
         on_progress(100);
         if !text.is_empty() {
             on_segment(text.clone());
         }
         Ok(text)
+    }
+
+    fn transcribe_segments(
+        &self,
+        audio: &[f32],
+        lang: Option<&str>,
+        mut on_progress: Box<dyn FnMut(i32) + Send>,
+        mut on_segment: Box<dyn FnMut(String) + Send>,
+    ) -> Result<Vec<TimedSegment>, String> {
+        // 区間の時刻が要るので常に単語タイムスタンプを求める。
+        let json = self.request(audio, lang, true, &mut *on_progress)?;
+        let total_cs = (audio.len() as i64 * 100) / WHISPER_SR as i64;
+        let segs = gemini_response_segments(&json, total_cs);
+        on_progress(100);
+        for seg in &segs {
+            on_segment(seg.text.clone());
+        }
+        Ok(segs)
     }
 }
 
@@ -745,6 +923,33 @@ impl TranscriptionEngine for LocalWhisperEngine {
             on_progress,
             on_segment,
         )
+    }
+
+    fn transcribe_segments(
+        &self,
+        audio: &[f32],
+        lang: Option<&str>,
+        on_progress: Box<dyn FnMut(i32) + Send>,
+        on_segment: Box<dyn FnMut(String) + Send>,
+    ) -> Result<Vec<TimedSegment>, String> {
+        // 話者は統合側で割り当てるので、ここでは話者区間を使わない。
+        let segs = transcribe_whisper_segments(
+            &self.model_path,
+            audio,
+            lang,
+            self.use_gpu,
+            &[],
+            on_progress,
+            on_segment,
+        )?;
+        Ok(segs
+            .into_iter()
+            .map(|s| TimedSegment {
+                start_cs: s.start_cs,
+                end_cs: s.end_cs,
+                text: s.text,
+            })
+            .collect())
     }
 }
 
@@ -1353,6 +1558,61 @@ mod tests {
             gemini_response_text(&v, true),
             "[00:00:01] はい。\n[00:01:05] SaaS APIです。"
         );
+    }
+
+    #[test]
+    fn gemini_segments_from_word_timestamps() {
+        // 文末で区間を切り、開始=最初の単語、終了=最後の単語の endOffset（無ければ次区間の開始）。
+        let v = serde_json::json!({"candidates":[{"content":{"parts":[
+            {"audioTranscription":{"text":"はい。SaaS API です。","words":[
+                {"word":"は","startOffset":"1.5s","endOffset":"1.6s"},
+                {"word":"い。","startOffset":"1.7s","endOffset":"2.0s"},
+                {"word":"SaaS","startOffset":"65.0s"},{"word":"API","startOffset":"65.4s"},
+                {"word":"です。","startOffset":"65.9s"}
+            ]}}
+        ]}}]});
+        let segs = gemini_response_segments(&v, 7000);
+        assert_eq!(
+            segs,
+            vec![
+                TimedSegment { start_cs: 150, end_cs: 200, text: "はい。".into() },
+                TimedSegment { start_cs: 6500, end_cs: 7000, text: "SaaS APIです。".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn gemini_segments_without_words_span_whole_audio() {
+        let v = serde_json::json!({"candidates":[{"content":{"parts":[
+            {"audioTranscription":{"text":"こんにちは"}}
+        ]}}]});
+        assert_eq!(
+            gemini_response_segments(&v, 1234),
+            vec![TimedSegment { start_cs: 0, end_cs: 1234, text: "こんにちは".into() }]
+        );
+        assert!(gemini_response_segments(&serde_json::json!({}), 100).is_empty());
+    }
+
+    fn wseg(start_cs: i64, label: &str, text: &str) -> WhisperSeg {
+        WhisperSeg { start_cs, end_cs: start_cs + 100, label: label.into(), text: text.into() }
+    }
+
+    #[test]
+    fn whisper_text_formats_match_previous_output() {
+        // 区間→本文の整形は従来の 4 通り（時刻有無×話者有無）と同一（リファクタの無回帰）。
+        let plain = [wseg(0, "", "こんにちは"), wseg(150, "", "元気です")];
+        assert_eq!(format_whisper_segments(&plain, false), "こんにちは元気です");
+        assert_eq!(
+            format_whisper_segments(&plain, true),
+            "[00:00:00] こんにちは\n[00:00:01] 元気です"
+        );
+        let spk = [wseg(0, "[話者1]", "こんにちは"), wseg(150, "[話者2]", "どうも")];
+        assert_eq!(format_whisper_segments(&spk, false), "[話者1] こんにちは\n[話者2] どうも");
+        assert_eq!(
+            format_whisper_segments(&spk, true),
+            "[00:00:00][話者1] こんにちは\n[00:00:01][話者2] どうも"
+        );
+        assert_eq!(format_whisper_segments(&[], true), "");
     }
 
     #[test]

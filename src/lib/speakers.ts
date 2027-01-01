@@ -32,6 +32,18 @@ export function detectSpeakers(transcript: string, prefix: string = SPEAKER_PREF
 }
 
 /**
+ * 複数の接頭辞について話者ラベルを検出し、接頭辞の順・各接頭辞内は番号順で返す。
+ * 別トラック録音（ADR-0038）の相手ラベル `[相手N]` を、既存の `[話者N]` と同じリネーム UI に載せる。
+ * @param transcript 文字起こし本文。
+ * @param prefixes 接頭辞の列（例 `["話者", "相手"]`）。空・重複は無視する。
+ * @returns 例 `["話者1","相手1","相手2"]`。
+ */
+export function detectAllSpeakers(transcript: string, prefixes: string[]): string[] {
+  const uniq = [...new Set(prefixes.filter((p) => p.length > 0))];
+  return uniq.flatMap((p) => detectSpeakers(transcript, p));
+}
+
+/**
  * 話者→名前の割当を一括置換の補正候補へ変換する（仕様 R9）。空欄の名前はスキップ。
  * `[話者N]` → `[入力名]` の全置換になるよう括弧付きで組み立て、applyCorrections に渡す。
  * @param names 話者トークン(例 `話者1`)→ 入力名(例 `田中`) のマップ。

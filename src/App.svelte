@@ -10,7 +10,7 @@
   import { onMount, onDestroy } from "svelte";
   import { estimateRemaining, formatRemaining } from "./lib/note";
   import { parseCorrections, applyCorrections, type Correction } from "./lib/corrections";
-  import { detectSpeakers, buildSpeakerRenames } from "./lib/speakers";
+  import { detectAllSpeakers, buildSpeakerRenames, SPEAKER_PREFIX } from "./lib/speakers";
   import { errorText, ERR_CODE_SEP } from "./lib/errors";
   import { modal } from "./lib/a11y";
   import { kindLabel } from "./lib/entry";
@@ -34,6 +34,8 @@
   import { LOCALE_STORAGE_KEY } from "./lib/i18n";
   import { statusText } from "./lib/status";
   import * as jobsLib from "./lib/jobs";
+  import RecordingMonitor from "./lib/RecordingMonitor.svelte";
+  import type { MonitorSnapshot, SourceMonitor } from "./lib/rec-monitor";
   import {
     type Provider,
     type SttProvider,
@@ -57,7 +59,11 @@
   } from "./lib/constants";
 
   let recording = $state(false);
+  // 録音中のライブ監視（ADR-0038）: ソースごとのレベル・デバイス名・状態。録音外は空。
+  let monitorSources = $state<SourceMonitor[]>([]);
   let error = $state<string | null>(null);
+  // 別トラック録音で片方のトラックだけ文字起こしに失敗した警告（ADR-0038 / 結果自体は出ている）。
+  let jobWarning = $state<string | null>(null);
   let startedAt = $state<number | null>(null);
   let status = $state<string>("");
   let eta = $state<string>("");
@@ -870,7 +876,10 @@
   // 置換ロジックは新設せず既存の一括置換(applyCorrections)を再利用する(R9)。
   let speakerNames = $state<Record<string, string>>({});
   // 本文から検出した話者(昇順・一意)。空ならリネームUIは出さない(R10)。
-  const detectedSpeakers = $derived(detectSpeakers(transcript ?? ""));
+  // 別トラック録音（ADR-0038）の相手ラベル [相手N] も同じリネーム UI に載せる。
+  const detectedSpeakers = $derived(
+    detectAllSpeakers(transcript ?? "", [SPEAKER_PREFIX, $_("dual.label_other_prefix")]),
+  );
   // 入力した名前で [話者N]→[名前] を全置換し、本文を更新・保存する。
   async function applySpeakerNames() {
     if (!transcript) return;
@@ -936,8 +945,10 @@
   // 録音トグル（S1.1）。開始でマイク収集、停止で文字起こし→保存→表示まで貫通する。
   async function toggle() {
     error = null;
+    jobWarning = null;
     if (!recording) {
       try {
+        monitorSources = [];
         await invoke("start_recording", {
           device: inputDevice || null,
           kind: inputDeviceKind || null,
@@ -955,12 +966,21 @@
     } else {
       recording = false;
       startedAt = null;
+      monitorSources = [];
       // タスクバーの録音中バッジを解除。
       void invoke("set_recording_overlay", { recording: false });
       // 文字起こしはバックグラウンドのジョブキューで走る（録音はすぐ再開できる＝非同期）。
       // 結果は job-* イベントで jobs[] に届く。処理中インジケータは activeJobs から導出。
       try {
-        await invoke("stop_recording", { timestamps: includeTimestamps });
+        // 別トラック録音（ADR-0038）の話者ラベルは UI 言語で渡す（他のソースでは使われない）。
+        await invoke("stop_recording", {
+          timestamps: includeTimestamps,
+          labels: {
+            me: $_("dual.label_me"),
+            other: $_("dual.label_other"),
+            otherPrefix: $_("dual.label_other_prefix"),
+          },
+        });
       } catch (e) {
         error = $_("errors.record_stop_failed", { values: { detail: errorText(e, $_) } });
       }
@@ -1095,6 +1115,10 @@
       if (recording) void toggle();
     });
     // status は Rust から安定コード(S_XXX)で届く → カタログでローカライズ(#462)。
+    // 録音中のライブ監視（ADR-0038）。停止後に遅れて届いた分は捨てる。
+    const unMonitor = listen<MonitorSnapshot>("rec-monitor", (e) => {
+      if (recording) monitorSources = e.payload.sources;
+    });
     const unStatus = listen<string>("status", (e) => {
       status = statusText(e.payload, $_);
       // ダウンロード進捗（数値）があれば directProgress にも即座に反映
@@ -1159,6 +1183,15 @@
       // 安定エラーコード(E_XXX)をローカライズして表示（生コードを露出させない / #462）。
       error = errorText(e.payload.code, $_);
     });
+    // 片方のトラックだけ失敗（ADR-0038）: 失敗した側と原因（ローカライズ済み）を警告として出す。
+    const unJobWarning = listen<{ jobId: number; code: string; cause: string }>(
+      "job-warning",
+      (e) => {
+        jobWarning = $_(`errors.rust.${e.payload.code}`, {
+          values: { detail: errorText(e.payload.cause, $_) },
+        });
+      },
+    );
     return () => {
       clearMomentaryTimer();
       unToggle.then((f) => f());
@@ -1166,6 +1199,7 @@
       unRelease.then((f) => f());
       unStartRec.then((f) => f());
       unStopRec.then((f) => f());
+      unMonitor.then((f) => f());
       unStatus.then((f) => f());
       unProgress.then((f) => f());
       unJobCreated.then((f) => f());
@@ -1174,6 +1208,7 @@
       unJobSegment.then((f) => f());
       unJobDone.then((f) => f());
       unJobError.then((f) => f());
+      unJobWarning.then((f) => f());
     };
   });
 </script>
@@ -1349,6 +1384,10 @@
         {$_("main.from_memo")}
       </button>
     </div>
+
+    {#if recording}
+      <RecordingMonitor sources={monitorSources} dual={inputDeviceKind === "dual"} />
+    {/if}
 
     <p class="hint">
       {$_("main.formats_hint", {
@@ -1664,6 +1703,9 @@
     {#if error}
       <p class="error" role="alert">{error}</p>
     {/if}
+    {#if jobWarning}
+      <p class="job-warning" role="status" data-testid="job-warning">{jobWarning}</p>
+    {/if}
   </div>
   <!-- 右下に控えめなバージョン表示。どの版での実行結果かを共有しやすくする。 -->
   {#if appVersion}
@@ -1939,6 +1981,7 @@
               <option value="input|">{$_("settings.source_default_mic")}</option>
               {#if IS_WINDOWS}
                 <option value="mix|">{$_("settings.source_mix")}</option>
+                <option value="dual|">{$_("settings.source_dual")}</option>
               {/if}
               {#each device.audioSources as s}
                 <option value={`${s.kind}|${s.id}`}>{s.label}</option>
@@ -1953,6 +1996,9 @@
             </button>
           </div>
           <p class="tip">{$_("settings.tip_record_source")}</p>
+          {#if inputDeviceKind === "dual"}
+            <p class="tip">{$_("settings.tip_record_source_dual")}</p>
+          {/if}
         </details>
       {/if}
 
@@ -2004,6 +2050,7 @@
             </tbody>
           </table>
           <p class="tip">{$_("settings.stt_axes.note")}</p>
+          <p class="tip">{$_("settings.stt_dual_cost_note")}</p>
           <!-- GPU実行(ADR-0028): Vulkan変種ビルドで表示。既定ON=起動時にGPUデバイスを検出し
                使えれば速度最適なGPUを自動選択。デバイス/ドライバ未検出ならCPU実行である旨を示す。
                ユーザーが明示的に無効化できるよう操作可能にし、未検出環境での表示矛盾も解消する。 -->
@@ -3603,6 +3650,14 @@
   }
   .center {
     text-align: center;
+  }
+  .job-warning {
+    font-size: 0.78rem;
+    color: var(--color-warning-text);
+    background: var(--color-warning-bg);
+    border: 1px solid var(--color-warning-border);
+    border-radius: 10px;
+    padding: 0.6rem 0.8rem;
   }
   .error {
     font-size: 0.78rem;
